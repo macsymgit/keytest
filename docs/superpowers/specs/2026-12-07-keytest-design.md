@@ -70,6 +70,8 @@ On first start, `cron` is seeded from the env var `KEYTEST_CRON` (default `0 * *
 ## Provider adapters
 Every adapter's base URL includes the version path.
 - **openai**: `POST {base}/chat/completions` with the header `Authorization: Bearer`, and `GET {base}/models`. Some newer models reject `max_tokens`. If a 400 mentions `max_completion_tokens`, retry once with that field.
+- **openai-responses**: `POST {base}/responses` with `input` and `max_output_tokens` (at least 16), Bearer auth, and the same `GET {base}/models`. Text is the `output_text` parts of the `message` items in `output`; tokens are `usage.input_tokens` and `usage.output_tokens`. For relays that serve only the Codex CLI request shape.
+- A 404 whose body says `unsupported_endpoint` or "only supports" is `error`, not `model_not_found`: the endpoint is refused, the model is fine.
 - **anthropic**: `POST {base}/messages` and `GET {base}/models`, with headers `x-api-key` and `anthropic-version: 2023-06-01`.
 
 The result fields are `ok`, `http_status`, `text`, `input_tokens`, `output_tokens`, `latency_ms`, and `error`.

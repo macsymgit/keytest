@@ -228,6 +228,8 @@ def classify(http_status: int | None, body: str = "") -> str:
         return "invalid_key"
     if code == 429:
         return "rate_limited"
+    if code == 404 and _has(r"unsupported_endpoint|only supports", body):
+        return "error"  # a relay that serves only some API shapes; the model is fine
     if code == 404:
         return "model_not_found"
     if code == 400 and _has(r'model[^"]{0,40}(not found|does not exist)|model_not_found|invalid model', body):
@@ -295,6 +297,10 @@ def _parse_ok(kind: str, data: dict) -> tuple[str, int | None, int | None]:
     if kind == "anthropic":
         text = "".join(b.get("text", "") for b in data.get("content") or [] if b.get("type") == "text")
         return text, usage.get("input_tokens"), usage.get("output_tokens")
+    if kind == "openai-responses":
+        text = "".join(c.get("text", "") for item in data.get("output") or [] if item.get("type") == "message"
+                       for c in item.get("content") or [] if c.get("type") == "output_text")
+        return text, usage.get("input_tokens"), usage.get("output_tokens")
     choices = data.get("choices") or [{}]
     text = (choices[0].get("message") or {}).get("content") or ""
     return text, usage.get("prompt_tokens"), usage.get("completion_tokens")
@@ -305,6 +311,8 @@ async def call_provider(p: dict, prompt: str, max_tokens: int, timeout_s: float)
     messages = [{"role": "user", "content": prompt}]
     if kind == "anthropic":
         url, body = f"{base}/messages", {"model": p["model"], "max_tokens": max_tokens, "messages": messages}
+    elif kind == "openai-responses":  # the Responses API rejects max_output_tokens below 16
+        url, body = f"{base}/responses", {"model": p["model"], "input": prompt, "max_output_tokens": max(16, max_tokens)}
     else:
         url, body = f"{base}/chat/completions", {"model": p["model"], "max_tokens": max_tokens, "messages": messages}
     start = time.perf_counter()
@@ -312,7 +320,7 @@ async def call_provider(p: dict, prompt: str, max_tokens: int, timeout_s: float)
         async with new_client(timeout_s) as client:
             start = time.perf_counter()
             resp = await client.post(url, json=body, headers=_headers(p))
-            if kind != "anthropic" and resp.status_code == 400 and "max_completion_tokens" in resp.text:
+            if kind == "openai" and resp.status_code == 400 and "max_completion_tokens" in resp.text:
                 body = {k: v for k, v in body.items() if k != "max_tokens"} | {"max_completion_tokens": max_tokens}
                 start = time.perf_counter()
                 resp = await client.post(url, json=body, headers=_headers(p))
@@ -764,7 +772,7 @@ async def guard(request: Request, call_next):
 
 class ProviderIn(BaseModel):
     name: str = Field(min_length=1, max_length=100)
-    kind: Literal["openai", "anthropic"]
+    kind: Literal["openai", "openai-responses", "anthropic"]
     base_url: str
     api_key: str = ""
     model: str = ""
@@ -772,7 +780,7 @@ class ProviderIn(BaseModel):
 
 
 class ModelsIn(BaseModel):
-    kind: Literal["openai", "anthropic"]
+    kind: Literal["openai", "openai-responses", "anthropic"]
     base_url: str
     api_key: str = ""
     provider_id: int | None = None

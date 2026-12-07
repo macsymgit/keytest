@@ -109,6 +109,9 @@ CASES = [  # (http_status, body, expected) — bodies modeled on documented prov
     (400, '{"error": {"message": "Unsupported value: \'temperature\' does not support 0.7 with this model. Only the default (1) value is supported.", "type": "invalid_request_error", "param": "temperature", "code": "unsupported_value"}}', "error"),
     (400, '[{"error":{"code":400,"message":"User location is not supported for the API use.","status":"FAILED_PRECONDITION"}}]', "region_blocked"),
     (429, '{"error":{"message":"Rate limit exceeded: free-models-per-day. Add 10 credits to unlock 1000 free model requests per day","code":429}}', "rate_limited"),
+    # a relay that serves only some API shapes answers 404 for the others; the model is fine
+    (404, '{"error":{"message":"This service only supports Codex CLI, Claude Code and Gemini CLI.","type":"invalid_request_error","code":"unsupported_endpoint"}}', "error"),
+    (404, '{"error":{"message":"The model `gpt-9` does not exist","code":"model_not_found"}}', "model_not_found"),
 ]
 
 @pytest.mark.parametrize("code,body,want", CASES)
@@ -159,6 +162,29 @@ def test_anthropic_ok():
                                          "usage":{"input_tokens":5,"output_tokens":2}})
     r = run_call(h, kind="anthropic")
     assert (r.status, r.text, r.input_tokens, r.output_tokens) == ("ok", "Hi", 5, 2)
+
+def test_responses_ok_parses_text_and_tokens():
+    def h(req):
+        assert req.url.path == "/v1/responses"
+        assert req.headers["authorization"] == "Bearer sk-KEY-1234567890"
+        body = json.loads(req.content)
+        assert body["input"] == "hi?" and body["max_output_tokens"] == 64 and "max_tokens" not in body
+        return httpx.Response(200, json={"status": "completed", "output": [
+            {"type": "reasoning", "summary": []},
+            {"type": "message", "content": [{"type": "output_text", "text": "Par"}, {"type": "output_text", "text": "is"}]}],
+            "usage": {"input_tokens": 9, "output_tokens": 3}})
+    r = run_call(h, kind="openai-responses")
+    assert (r.status, r.text, r.input_tokens, r.output_tokens) == ("ok", "Paris", 9, 3)
+
+def test_responses_max_output_tokens_floor():
+    seen = []
+    def h(req):
+        seen.append(json.loads(req.content)["max_output_tokens"])
+        return httpx.Response(200, json={"output": [], "usage": {}})
+    app.HTTP_TRANSPORT = httpx.MockTransport(h)
+    p = {"kind": "openai-responses", "base_url": "https://x.test/v1", "api_key": "k", "model": "m"}
+    assert asyncio.run(app.call_provider(p, "hi?", 8, 5)).status == "ok"
+    assert seen == [16]                         # the Responses API rejects values below 16
 
 def test_timeout_is_provider_down():
     def h(req): raise httpx.ReadTimeout("slow", request=req)
@@ -412,6 +438,12 @@ def test_key_never_returned_and_blank_keeps(tmp_path):
     exp = c.get("/api/export").json()["providers"][0]
     assert exp["api_key"] == "sk-KEY-1234567890"        # Review Focus 5: stripped, and kept
     assert exp["base_url"] == "https://x.test/v1"
+
+def test_responses_kind_saves_and_exports(tmp_path):
+    app.init(tmp_path); c = client()
+    r = c.post("/api/providers", json={"name":"r","kind":"openai-responses","base_url":"https://x.test/v1","api_key":"k","model":"m"})
+    assert r.status_code == 201
+    assert c.get("/api/export").json()["providers"][0]["kind"] == "openai-responses"
 
 def test_run_conflict(tmp_path):
     app.init(tmp_path); app.RUN_ACTIVE = True

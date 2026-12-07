@@ -2,7 +2,7 @@
 
 keytest checks which of your LLM API keys still work, and why the rest don't. It sends one short prompt to every provider you add, on demand from a web page or on a cron schedule, and sorts the results by failure type. It keeps the history and can alert you when a key changes status.
 
-It is one container with one SQLite file. It speaks the OpenAI-compatible API (OpenAI, Groq, DeepSeek, OpenRouter, Gemini's OpenAI endpoint, Ollama and others) and the Anthropic API.
+It is one container with one SQLite file. It speaks the OpenAI-compatible API (OpenAI, Groq, DeepSeek, OpenRouter, Gemini's OpenAI endpoint, Ollama and others), the OpenAI Responses API, and the Anthropic API. Pick **OpenAI Responses API (Codex)** as the kind for relays that accept only Codex CLI traffic and answer chat requests with `unsupported_endpoint`.
 
 ## Quick start
 
