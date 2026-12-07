@@ -471,3 +471,10 @@ def test_import_export_roundtrip(tmp_path):
     data = {"providers": [{"name":"g","kind":"openai","base_url":"https://x.test/v1","api_key":"k-123456789012","model":"m","enabled":True}]}
     assert c.post("/api/import", json=data).json() == {"imported": 1}
     assert c.get("/api/export").json() == data
+
+
+def test_unconfigured_targets_survive_master_key_change(tmp_path, monkeypatch):   # found in Task 9 browser check
+    monkeypatch.setenv("KEYTEST_SECRET_KEY", Fernet.generate_key().decode()); app.init(tmp_path)
+    monkeypatch.setenv("KEYTEST_SECRET_KEY", Fernet.generate_key().decode()); app.init(tmp_path)
+    s = client().get("/api/settings").json()
+    assert "targets_error" not in s and s["alert_targets"] == []

@@ -49,7 +49,7 @@ DEFAULT_SETTINGS = {
     "concurrency": "10",
     "retention_days": "90",
     "alert_policy": "changes",
-    "alert_targets": "[]",
+    "alert_targets": "",
     "smtp_host": "",
     "smtp_port": "587",
     "smtp_user": "",

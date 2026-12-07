@@ -1,1 +1,423 @@
-<!DOCTYPE html><title>keytest</title>
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>keytest</title>
+<style>
+  :root { --fg:#1d2330; --muted:#667085; --line:#e4e7ec; --bg:#f7f8fa; --card:#fff; --accent:#2f5bea;
+          --ok:#12805c; --bad:#c4320a; --warn:#b54708; font-family: system-ui, -apple-system, "Segoe UI", sans-serif; }
+  * { box-sizing: border-box; }
+  body { margin:0; background:var(--bg); color:var(--fg); font-size:14px; }
+  header { display:flex; align-items:center; gap:24px; padding:12px 24px; background:var(--card); border-bottom:1px solid var(--line); }
+  header h1 { font-size:16px; margin:0; letter-spacing:.02em; }
+  header .sched { margin-left:auto; color:var(--muted); font-size:13px; text-align:right; }
+  nav { display:flex; gap:4px; }
+  nav button { border:0; background:none; padding:8px 12px; border-radius:6px; cursor:pointer; color:var(--muted); font:inherit; }
+  nav button[aria-selected=true] { background:var(--bg); color:var(--fg); font-weight:600; }
+  main { max-width:1200px; margin:0 auto; padding:20px 24px 60px; }
+  .banner { padding:10px 24px; font-size:13px; }
+  .banner.warn { background:#fffaeb; color:var(--warn); border-bottom:1px solid #fedf89; }
+  .banner.err { background:#fef3f2; color:var(--bad); border-bottom:1px solid #fecdca; }
+  .toolbar { display:flex; gap:8px; align-items:center; margin-bottom:12px; flex-wrap:wrap; }
+  .toolbar .msg { color:var(--muted); margin-left:8px; }
+  button.btn, a.btn { font:inherit; padding:6px 12px; border:1px solid var(--line); background:var(--card); border-radius:6px; cursor:pointer; color:var(--fg); text-decoration:none; }
+  button.btn.primary { background:var(--accent); border-color:var(--accent); color:#fff; }
+  button.btn:disabled { opacity:.5; cursor:default; }
+  table { width:100%; border-collapse:collapse; background:var(--card); border:1px solid var(--line); border-radius:8px; overflow:hidden; }
+  th, td { text-align:left; padding:8px 10px; border-bottom:1px solid var(--line); vertical-align:top; }
+  th { font-size:12px; color:var(--muted); font-weight:600; background:#fbfbfc; }
+  tr:last-child td { border-bottom:0; }
+  td.num { font-variant-numeric: tabular-nums; }
+  .mono { font-family: ui-monospace, Consolas, monospace; font-size:12.5px; }
+  .st-ok { color:var(--ok); } .st-bad { color:var(--bad); } .st-warn { color:var(--warn); } .muted { color:var(--muted); }
+  .err-text { color:var(--bad); }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:8px; padding:16px; margin-bottom:16px; }
+  .card h3 { margin:0 0 8px; font-size:14px; }
+  .group-hint { color:var(--muted); margin:-4px 0 8px; }
+  .grid { display:grid; grid-template-columns: 200px 1fr; gap:8px 16px; align-items:center; max-width:760px; }
+  .grid label { color:var(--muted); }
+  input, select { font:inherit; padding:6px 8px; border:1px solid var(--line); border-radius:6px; width:100%; background:#fff; }
+  input[type=checkbox] { width:auto; }
+  .field-err { color:var(--bad); font-size:12.5px; grid-column:2; }
+  dialog { border:1px solid var(--line); border-radius:10px; padding:20px; width:min(560px, 92vw); }
+  dialog::backdrop { background:rgba(16,24,40,.35); }
+  .row { display:flex; gap:8px; }
+  .split { display:grid; grid-template-columns: 300px 1fr; gap:16px; align-items:start; }
+  .runlist tr { cursor:pointer; } .runlist tr.sel td { background:#eef2fe; }
+  .targets td { padding:4px 6px; } .targets input, .targets select { padding:4px 6px; }
+  pre.reply { white-space:pre-wrap; margin:0; font-size:12.5px; }
+</style>
+</head>
+<body>
+<div id="banners"></div>
+<header>
+  <h1>keytest</h1>
+  <nav role="tablist">
+    <button role="tab" data-tab="providers" aria-selected="true">Providers</button>
+    <button role="tab" data-tab="runs" aria-selected="false">Runs &amp; Reports</button>
+    <button role="tab" data-tab="settings" aria-selected="false">Settings</button>
+  </nav>
+  <div class="sched"><div id="next-run">Next run: …</div><div id="last-run" class="muted"></div></div>
+</header>
+
+<main>
+  <section id="tab-providers">
+    <div class="toolbar">
+      <button class="btn" id="add-btn">+ Add</button>
+      <button class="btn primary" id="testall-btn">Test all</button>
+      <button class="btn" id="import-btn">Import</button>
+      <input type="file" id="import-file" accept="application/json,.json" hidden>
+      <a class="btn" href="/api/export" download="keytest-export.json">Export (contains API keys)</a>
+      <span class="msg" id="prov-msg" role="status"></span>
+    </div>
+    <table>
+      <thead><tr><th>Name</th><th>Model</th><th>Key</th><th>Status</th><th>Since</th><th>30d %</th><th>Action</th></tr></thead>
+      <tbody id="prov-body"><tr><td colspan="7" class="muted">Loading…</td></tr></tbody>
+    </table>
+  </section>
+
+  <section id="tab-runs" hidden>
+    <div class="split">
+      <table class="runlist">
+        <thead><tr><th>Time</th><th>Trigger</th><th>State</th><th>OK</th></tr></thead>
+        <tbody id="runs-body"></tbody>
+      </table>
+      <div id="report"><div class="card muted">Select a run.</div></div>
+    </div>
+  </section>
+
+  <section id="tab-settings" hidden>
+    <form id="settings-form" class="card">
+      <h3>Schedule</h3>
+      <div class="grid">
+        <label for="s-cron">Cron (5 fields)</label><input id="s-cron" name="cron" class="mono">
+        <div class="field-err" id="err-cron"></div>
+        <label for="s-enabled">Schedule enabled</label><input type="checkbox" id="s-enabled" name="schedule_enabled">
+      </div>
+      <h3 style="margin-top:16px">Checks</h3>
+      <div class="grid">
+        <label for="s-mode">Prompt</label>
+        <select id="s-mode" name="prompt_mode"><option value="builtin">Built-in list</option><option value="generate">Generated by a provider</option></select>
+        <label for="s-gen">Generator provider</label><select id="s-gen" name="prompt_provider_id"><option value="">—</option></select>
+        <label for="s-max">max_tokens</label><input id="s-max" name="max_tokens" type="number" min="1" max="4096">
+        <label for="s-timeout">Timeout (s)</label><input id="s-timeout" name="timeout_s" type="number" min="1" max="600">
+        <label for="s-conc">Concurrency</label><input id="s-conc" name="concurrency" type="number" min="1" max="50">
+        <label for="s-ret">Retention (days)</label><input id="s-ret" name="retention_days" type="number" min="1" max="3650">
+      </div>
+      <h3 style="margin-top:16px">Alerts</h3>
+      <div class="grid">
+        <label for="s-policy">Policy</label>
+        <select id="s-policy" name="alert_policy"><option value="changes">On status change</option><option value="every_failure">Every run with failures</option></select>
+      </div>
+      <p class="err-text" id="err-targets"></p>
+      <table class="targets" style="margin:8px 0">
+        <thead><tr><th>Type</th><th>URL (blank = keep)</th><th>Telegram chat id</th><th></th></tr></thead>
+        <tbody id="targets-body"></tbody>
+      </table>
+      <div class="row"><button type="button" class="btn" id="add-target">+ Target</button>
+        <button type="button" class="btn" id="test-alert">Send test alert</button></div>
+      <div id="alert-results" class="muted" style="margin-top:8px"></div>
+      <h3 style="margin-top:16px">Email (SMTP)</h3>
+      <div class="grid">
+        <label for="s-host">Host</label><input id="s-host" name="smtp_host">
+        <label for="s-port">Port</label><input id="s-port" name="smtp_port" type="number">
+        <label for="s-user">User</label><input id="s-user" name="smtp_user">
+        <label for="s-pass">Password</label><input id="s-pass" name="smtp_password" type="password" placeholder="blank = keep current">
+        <div class="field-err" id="err-smtp"></div>
+        <label for="s-from">From</label><input id="s-from" name="smtp_from">
+        <label for="s-to">To</label><input id="s-to" name="smtp_to">
+      </div>
+      <div class="row" style="margin-top:16px"><button class="btn primary" type="submit">Save settings</button>
+        <span class="msg" id="settings-msg" role="status"></span></div>
+    </form>
+  </section>
+</main>
+
+<dialog id="edit-dlg">
+  <form method="dialog" id="edit-form">
+    <h3 id="edit-title" style="margin-top:0">Provider</h3>
+    <div class="grid" style="grid-template-columns:120px 1fr">
+      <label for="e-preset">Preset</label><select id="e-preset"><option value="">—</option></select>
+      <label for="e-name">Name</label><input id="e-name" required maxlength="100">
+      <label for="e-kind">Kind</label><select id="e-kind"><option value="openai">OpenAI-compatible</option><option value="anthropic">Anthropic</option></select>
+      <label for="e-base">Base URL</label><input id="e-base" class="mono" required>
+      <label for="e-key">API key</label><input id="e-key" class="mono" type="password" autocomplete="off">
+      <label for="e-model">Model</label>
+      <div class="row"><input id="e-model" list="e-models" class="mono"><datalist id="e-models"></datalist>
+        <button type="button" class="btn" id="fetch-models">Fetch models</button></div>
+      <div class="field-err" id="err-models"></div>
+      <label for="e-enabled">Enabled</label><input type="checkbox" id="e-enabled" checked>
+    </div>
+    <p class="err-text" id="err-edit"></p>
+    <div class="row" style="justify-content:space-between;margin-top:12px">
+      <button type="button" class="btn" id="delete-btn">Delete</button>
+      <div class="row"><button type="button" class="btn" id="cancel-btn">Cancel</button>
+        <button type="submit" class="btn primary" id="save-btn">Save</button></div>
+    </div>
+  </form>
+</dialog>
+
+<script>
+const $ = (s) => document.querySelector(s);
+const esc = (v) => String(v ?? "").replace(/[&<>"']/g, (c) => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+const when = (iso) => iso ? new Date(iso).toLocaleString() : "—";
+const ICON = {ok:"✅", invalid_key:"🔑", no_credit:"💳", region_blocked:"🌐", rate_limited:"⏳",
+              model_not_found:"❓", provider_down:"🔌", error:"⚠️"};
+const stClass = (s) => s === "ok" ? "st-ok" : (s === "rate_limited" || s === "provider_down") ? "st-warn" : "st-bad";
+const fmtStatus = (s) => s ? `<span class="${stClass(s)}">${ICON[s] || ""} ${esc(s)}</span>` : '<span class="muted">untested</span>';
+
+function ago(iso) {
+  if (!iso) return "—";
+  const s = Math.max(0, (Date.now() - new Date(iso).getTime()) / 1000);
+  if (s < 90) return "just now";
+  if (s < 5400) return `${Math.round(s / 60)} min`;
+  if (s < 129600) return `${Math.round(s / 3600)} h`;
+  return `${Math.round(s / 86400)} days`;
+}
+
+async function api(path, opts = {}) {
+  const init = {...opts, headers: {...(opts.headers || {})}};
+  if (opts.json !== undefined) { init.body = JSON.stringify(opts.json); init.headers["Content-Type"] = "application/json"; }
+  const r = await fetch(path, init);
+  let data = null;
+  try { data = await r.json(); } catch { /* empty body */ }
+  if (!r.ok) {
+    const d = data && data.detail;
+    const msg = Array.isArray(d) ? d.map((e) => `${(e.loc || []).slice(1).join(".")}: ${e.msg}`).join("; ") : (d || `HTTP ${r.status}`);
+    throw Object.assign(new Error(msg), {status: r.status});
+  }
+  return data;
+}
+
+/* ---------- tabs ---------- */
+document.querySelectorAll("nav button").forEach((b) => b.addEventListener("click", () => showTab(b.dataset.tab)));
+function showTab(name) {
+  document.querySelectorAll("nav button").forEach((b) => b.setAttribute("aria-selected", String(b.dataset.tab === name)));
+  for (const t of ["providers", "runs", "settings"]) $(`#tab-${t}`).hidden = t !== name;
+  if (name === "providers") loadProviders();
+  if (name === "runs") loadRuns();
+  if (name === "settings") loadSettings();
+}
+
+/* ---------- status header ---------- */
+async function loadStatus() {
+  try {
+    const s = await api("/api/status");
+    $("#next-run").textContent = "Next run: " + (s.next_run ? when(s.next_run) : "not scheduled");
+    $("#last-run").textContent = s.last_scheduled ? `Last scheduled run: ${when(s.last_scheduled.started_at)} (${s.last_scheduled.state})` : "";
+    let html = "";
+    if (s.key_from_file) html += '<div class="banner warn">Master key stored next to the DB. Set KEYTEST_SECRET_KEY in .env and restart; existing secrets stay readable.</div>';
+    if (s.tz_error) html += `<div class="banner err">${esc(s.tz_error)}</div>`;
+    $("#banners").innerHTML = html;
+  } catch (e) { $("#next-run").textContent = "Status unavailable: " + e.message; }
+}
+loadStatus(); setInterval(loadStatus, 30000);
+
+/* ---------- providers ---------- */
+let providers = [];
+async function loadProviders() {
+  providers = await api("/api/providers");
+  $("#prov-body").innerHTML = providers.length ? providers.map((p) => `
+    <tr>
+      <td>${esc(p.name)}${p.enabled ? "" : ' <span class="muted">(disabled)</span>'}</td>
+      <td class="mono">${esc(p.model)}</td>
+      <td class="mono ${p.key_ok ? "" : "err-text"}">${esc(p.key_mask) || '<span class="muted">none</span>'}</td>
+      <td>${fmtStatus(p.status)}</td>
+      <td title="${esc(when(p.since))}">${p.since ? ago(p.since) : "—"}</td>
+      <td class="num">${p.uptime_30d ?? "—"}</td>
+      <td><button class="btn" data-test="${p.id}">Test</button> <button class="btn" data-edit="${p.id}" aria-label="Edit ${esc(p.name)}">✎</button></td>
+    </tr>`).join("") : '<tr><td colspan="7" class="muted">No providers yet. Click “+ Add”.</td></tr>';
+}
+$("#prov-body").addEventListener("click", async (ev) => {
+  const t = ev.target.closest("button");
+  if (!t) return;
+  if (t.dataset.edit) return openEdit(providers.find((p) => p.id == t.dataset.edit));
+  if (t.dataset.test) {
+    t.disabled = true; t.textContent = "…";
+    try {
+      const r = await api(`/api/providers/${t.dataset.test}/test`, {method: "POST"});
+      $("#prov-msg").textContent = r.status === "ok" ? `${r.provider_name}: ok in ${r.latency_ms} ms` : `${r.provider_name}: ${r.status}`;
+    } catch (e) { $("#prov-msg").textContent = e.message; }
+    loadProviders();
+  }
+});
+$("#testall-btn").addEventListener("click", async () => {
+  try {
+    const {id} = await api("/api/runs", {method: "POST"});
+    showTab("runs"); openRun(id, true);
+  } catch (e) { $("#prov-msg").textContent = e.status === 409 ? "A run is already in progress." : e.message; }
+});
+$("#import-btn").addEventListener("click", () => $("#import-file").click());
+$("#import-file").addEventListener("change", (ev) => {
+  const f = ev.target.files[0]; if (!f) return;
+  const rd = new FileReader();
+  rd.onload = async () => {
+    try {
+      const r = await api("/api/import", {method: "POST", json: JSON.parse(rd.result)});
+      $("#prov-msg").textContent = `Imported ${r.imported} provider(s).`; loadProviders();
+    } catch (e) { $("#prov-msg").textContent = "Import failed: " + e.message; }
+    ev.target.value = "";
+  };
+  rd.readAsText(f);
+});
+
+/* ---------- edit dialog ---------- */
+let editing = null, presetList = [];
+api("/api/presets").then((ps) => {
+  presetList = ps;
+  $("#e-preset").innerHTML += ps.map((p, i) => `<option value="${i}">${esc(p.name)}</option>`).join("");
+});
+$("#e-preset").addEventListener("change", (ev) => {
+  const p = presetList[ev.target.value]; if (!p) return;
+  $("#e-kind").value = p.kind; $("#e-base").value = p.base_url;
+  if (!$("#e-name").value) $("#e-name").value = p.name;
+});
+$("#add-btn").addEventListener("click", () => openEdit(null));
+function openEdit(p) {
+  editing = p;
+  $("#edit-title").textContent = p ? `Edit ${p.name}` : "Add provider";
+  $("#e-preset").value = ""; $("#e-name").value = p?.name || ""; $("#e-kind").value = p?.kind || "openai";
+  $("#e-base").value = p?.base_url || ""; $("#e-key").value = ""; $("#e-model").value = p?.model || "";
+  $("#e-enabled").checked = p ? p.enabled : true;
+  $("#e-key").placeholder = p ? "blank = keep current key" : "API key (blank for Ollama)";
+  $("#e-models").innerHTML = ""; $("#err-models").textContent = ""; $("#err-edit").textContent = "";
+  $("#delete-btn").hidden = !p;
+  $("#edit-dlg").showModal();
+}
+$("#cancel-btn").addEventListener("click", () => $("#edit-dlg").close());
+$("#fetch-models").addEventListener("click", async () => {
+  $("#err-models").textContent = "Fetching…";
+  try {
+    const ids = await api("/api/models", {method: "POST", json: {kind: $("#e-kind").value, base_url: $("#e-base").value,
+                                          api_key: $("#e-key").value, provider_id: editing?.id ?? null}});
+    $("#e-models").innerHTML = ids.map((m) => `<option value="${esc(m)}">`).join("");
+    $("#err-models").textContent = `${ids.length} models found; type to filter.`;
+  } catch (e) { $("#err-models").textContent = "Could not fetch models: " + e.message + " (type the model name)"; }
+});
+$("#edit-form").addEventListener("submit", async (ev) => {
+  ev.preventDefault();
+  const body = {name: $("#e-name").value, kind: $("#e-kind").value, base_url: $("#e-base").value,
+                api_key: $("#e-key").value, model: $("#e-model").value, enabled: $("#e-enabled").checked};
+  try {
+    if (editing) await api(`/api/providers/${editing.id}`, {method: "PUT", json: body});
+    else await api("/api/providers", {method: "POST", json: body});
+    $("#edit-dlg").close(); loadProviders();
+  } catch (e) { $("#err-edit").textContent = e.message; }
+});
+$("#delete-btn").addEventListener("click", async () => {
+  if (!editing) return;
+  await api(`/api/providers/${editing.id}`, {method: "DELETE"});
+  $("#edit-dlg").close(); loadProviders();
+});
+
+/* ---------- runs & reports ---------- */
+let currentRun = null, pollTimer = null;
+async function loadRuns() {
+  const runs = await api("/api/runs");
+  $("#runs-body").innerHTML = runs.map((r) => `
+    <tr data-run="${r.id}" class="${r.id === currentRun ? "sel" : ""}">
+      <td>${esc(when(r.started_at))}</td><td>${esc(r.trigger)}</td><td>${esc(r.state)}</td>
+      <td class="num">${r.state === "skipped" ? "—" : `${r.ok_count}/${r.total}`}</td></tr>`).join("")
+    || '<tr><td colspan="4" class="muted">No runs yet.</td></tr>';
+}
+$("#runs-body").addEventListener("click", (ev) => { const tr = ev.target.closest("tr[data-run]"); if (tr) openRun(+tr.dataset.run); });
+
+async function openRun(id, poll = false) {
+  currentRun = id; clearTimeout(pollTimer);
+  const rep = await api(`/api/runs/${id}`);
+  renderReport(rep);
+  loadRuns();
+  if (rep.run.state === "running" || poll && rep.run.state === "running") pollTimer = setTimeout(() => openRun(id, true), 1000);
+  else if (poll) { loadProviders(); loadStatus(); }
+}
+function renderReport(rep) {
+  const r = rep.run;
+  const done = rep.groups.reduce((n, g) => n + g.results.length, 0) + rep.ok.length;
+  let html = `<div class="card"><div class="row" style="justify-content:space-between">
+      <h3>Run ${r.id} · ${esc(r.trigger)} · ${esc(r.state)}${r.state === "running" ? ` (${done}/${r.total})` : ""}</h3>
+      <a class="btn" href="/api/runs/${r.id}/report.md">Download .md</a></div>
+      <div class="muted">${esc(when(r.started_at))} · OK ${r.ok_count}/${r.total}</div>
+      <p><b>Prompt</b> <span class="muted">(${esc(r.prompt_source || "—")})</span>: ${esc(r.prompt || "—")}</p></div>`;
+  for (const g of rep.groups) {
+    html += `<div class="card"><h3>${fmtStatus(g.status)} · ${g.results.length}</h3><p class="group-hint">${esc(g.hint)}</p>
+      <table><thead><tr><th>Provider</th><th>Model</th><th>HTTP</th><th>Error</th></tr></thead><tbody>
+      ${g.results.map((x) => `<tr><td>${esc(x.provider_name)}</td><td class="mono">${esc(x.model)}</td>
+        <td class="num">${esc(x.http_status ?? "—")}</td><td class="mono">${esc(x.error_text)}</td></tr>`).join("")}
+      </tbody></table></div>`;
+  }
+  if (rep.ok.length) {
+    html += `<div class="card"><h3>${fmtStatus("ok")} · ${rep.ok.length}</h3>
+      <table><thead><tr><th>Provider</th><th>Model</th><th>Latency</th><th>Tokens in/out</th><th>Reply</th></tr></thead><tbody>
+      ${rep.ok.map((x) => `<tr><td>${esc(x.provider_name)}</td><td class="mono">${esc(x.model)}</td>
+        <td class="num">${esc(x.latency_ms)} ms</td><td class="num">${esc(x.input_tokens ?? "—")}/${esc(x.output_tokens ?? "—")}</td>
+        <td><pre class="reply">${esc(x.response_text) || '<span class="muted">(empty)</span>'}</pre></td></tr>`).join("")}
+      </tbody></table></div>`;
+  }
+  $("#report").innerHTML = html;
+}
+
+/* ---------- settings ---------- */
+const TYPES = ["slack", "discord", "telegram", "webhook"];
+function targetRow(t = {type: "slack"}) {
+  const tr = document.createElement("tr");
+  tr.dataset.id = t.id || "";
+  tr.innerHTML = `<td><select aria-label="Target type">${TYPES.map((x) => `<option ${x === t.type ? "selected" : ""}>${x}</option>`).join("")}</select></td>
+    <td><input aria-label="Target URL" class="mono" placeholder="${t.id ? esc(t.url) + " (blank = keep)" : "https://…"}"></td>
+    <td><input aria-label="Telegram chat id" value="${esc(t.chat_id || "")}"></td>
+    <td><button type="button" class="btn" aria-label="Remove target">✕</button></td>`;
+  tr.querySelector("button").addEventListener("click", () => tr.remove());
+  return tr;
+}
+$("#add-target").addEventListener("click", () => $("#targets-body").append(targetRow()));
+
+async function loadSettings() {
+  const [s, provs] = await Promise.all([api("/api/settings"), api("/api/providers")]);
+  const f = $("#settings-form");
+  for (const k of ["cron", "max_tokens", "timeout_s", "concurrency", "retention_days", "prompt_mode", "alert_policy",
+                   "smtp_host", "smtp_port", "smtp_user", "smtp_from", "smtp_to"]) f.elements[k].value = s[k];
+  f.elements.schedule_enabled.checked = s.schedule_enabled === "1";
+  $("#s-gen").innerHTML = '<option value="">—</option>' + provs.map((p) => `<option value="${p.id}">${esc(p.name)}</option>`).join("");
+  $("#s-gen").value = s.prompt_provider_id;
+  f.elements.smtp_password.value = "";
+  f.elements.smtp_password.placeholder = s.smtp_password ? `${s.smtp_password} (blank = keep)` : "not set";
+  $("#err-smtp").textContent = s.smtp_password_error || "";
+  $("#err-targets").textContent = s.targets_error || "";
+  $("#targets-body").replaceChildren(...s.alert_targets.map(targetRow));
+  $("#err-cron").textContent = ""; $("#settings-msg").textContent = "";
+}
+$("#settings-form").addEventListener("submit", async (ev) => {
+  ev.preventDefault();
+  const f = ev.target, num = (k) => f.elements[k].value === "" ? null : Number(f.elements[k].value);
+  const body = {cron: f.elements.cron.value, schedule_enabled: f.elements.schedule_enabled.checked,
+    prompt_mode: f.elements.prompt_mode.value, prompt_provider_id: f.elements.prompt_provider_id.value ? Number(f.elements.prompt_provider_id.value) : null,
+    max_tokens: num("max_tokens"), timeout_s: num("timeout_s"), concurrency: num("concurrency"), retention_days: num("retention_days"),
+    alert_policy: f.elements.alert_policy.value,
+    alert_targets: [...$("#targets-body").children].map((tr) => {
+      const [sel, url, chat] = tr.querySelectorAll("select, input");
+      return {id: tr.dataset.id || null, type: sel.value, url: url.value, chat_id: chat.value};
+    }),
+    smtp_host: f.elements.smtp_host.value, smtp_port: num("smtp_port"), smtp_user: f.elements.smtp_user.value,
+    smtp_password: f.elements.smtp_password.value, smtp_from: f.elements.smtp_from.value, smtp_to: f.elements.smtp_to.value};
+  $("#err-cron").textContent = "";
+  try {
+    await api("/api/settings", {method: "PUT", json: body});
+    await loadSettings(); $("#settings-msg").textContent = "Saved."; loadStatus();
+  } catch (e) {
+    if (/cron/i.test(e.message)) $("#err-cron").textContent = e.message;
+    $("#settings-msg").textContent = "Not saved: " + e.message;
+  }
+});
+$("#test-alert").addEventListener("click", async () => {
+  $("#alert-results").textContent = "Sending… (save settings first if you changed targets)";
+  try {
+    const res = await api("/api/alerts/test", {method: "POST"});
+    $("#alert-results").innerHTML = res.length ? res.map((r) => `<div>${r.ok ? "✅" : "❌"} ${esc(r.target)} ${r.ok ? "" : "— " + esc(r.error)}</div>`).join("")
+      : "No targets configured.";
+  } catch (e) { $("#alert-results").textContent = e.message; }
+});
+
+loadProviders();
+</script>
+</body>
+</html>
