@@ -1,4 +1,4 @@
-import asyncio, json, os, sqlite3
+import asyncio, json, logging, os, sqlite3
 import httpx, pytest
 from cryptography.fernet import Fernet, InvalidToken
 import app
@@ -489,3 +489,46 @@ def test_cli_check_exit_code(tmp_path, monkeypatch, capsys):
     assert app.main(["check"]) == 0
     add_provider("broken", key="bad-key-0000000")
     assert app.main(["check"]) == 1 and "broken" in capsys.readouterr().out
+
+
+# --- final review fixes ---
+
+def test_non_ascii_key_does_not_abort_run(tmp_path):                  # final review I1
+    app.init(tmp_path); app.HTTP_TRANSPORT = httpx.MockTransport(ok_handler)
+    add_provider("good"); zw = add_provider("zw", key="sk-​KEY-1234567890")
+    rid = app.begin_run("schedule"); asyncio.run(app.execute_run(rid))
+    with app.db() as c:
+        run = c.execute("select state, ok_count, total from runs where id=?", (rid,)).fetchone()
+        st = dict(c.execute("select provider_name, status from results where run_id=?", (rid,)).fetchall())
+    assert tuple(run) == ("done", 1, 2) and st == {"good": "ok", "zw": "error"}
+    assert asyncio.run(app.test_single(zw))["status"] == "error"
+    app.set_setting("prompt_mode", "generate"); app.set_setting("prompt_provider_id", str(zw))
+    assert asyncio.run(app.pick_prompt())[1] == "fallback"
+
+def test_httpx_request_log_silenced_when_serving(tmp_path, monkeypatch, caplog):  # final review I2
+    monkeypatch.setattr(app, "DATA_DIR", tmp_path)
+    caplog.set_level(logging.INFO)                     # root at INFO, as under `serve`
+    logging.getLogger("httpx").setLevel(logging.NOTSET)
+    with TestClient(app.app, base_url="http://localhost"):
+        assert logging.getLogger("httpx").getEffectiveLevel() >= logging.WARNING
+
+def test_bad_env_cron_falls_back_and_is_reported(tmp_path, monkeypatch):  # final review M1 → Important
+    monkeypatch.setenv("KEYTEST_CRON", "hourly"); app.init(tmp_path)
+    assert app.get_setting("cron") == "0 * * * *"
+    assert "KEYTEST_CRON" in client().get("/api/status").json()["cron_error"]
+
+def test_begin_run_db_error_leaves_flag_clear(tmp_path, monkeypatch):   # final review M2 → Important
+    app.init(tmp_path)
+    def broken(): raise sqlite3.OperationalError("database is locked")
+    monkeypatch.setattr(app, "db", broken)
+    with pytest.raises(sqlite3.OperationalError): app.begin_run("schedule")
+    assert app.RUN_ACTIVE is False
+
+def test_save_under_wrong_key_keeps_unreadable_targets(tmp_path, monkeypatch):  # final review M3 → Important
+    key_a = Fernet.generate_key().decode()
+    monkeypatch.setenv("KEYTEST_SECRET_KEY", key_a); app.init(tmp_path)
+    app.set_setting("alert_targets", json.dumps([{"id": "t1", "type": "slack", "url": "https://hooks.test/x"}]))
+    monkeypatch.setenv("KEYTEST_SECRET_KEY", Fernet.generate_key().decode()); app.init(tmp_path)
+    assert client().put("/api/settings", json={"alert_targets": [], "max_tokens": 32}).status_code == 200
+    monkeypatch.setenv("KEYTEST_SECRET_KEY", key_a); app.init(tmp_path)
+    assert json.loads(app.get_setting("alert_targets"))[0]["url"] == "https://hooks.test/x"

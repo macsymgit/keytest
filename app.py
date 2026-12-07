@@ -35,6 +35,7 @@ DATA_DIR = Path(__file__).resolve().parent / "data"
 DB_PATH: Path = DATA_DIR / "keytest.db"
 KEY_FROM_FILE = False
 TZ_ERROR: str | None = None
+CRON_ERROR: str | None = None
 _CIPHER: MultiFernet | None = None
 _TZ: ZoneInfo = ZoneInfo("UTC")
 
@@ -166,7 +167,7 @@ def read_secret(key: str) -> str | None:
 
 
 def init(data_dir: Path) -> None:
-    global DB_PATH, KEY_FROM_FILE, TZ_ERROR, _CIPHER, _TZ
+    global DB_PATH, KEY_FROM_FILE, TZ_ERROR, CRON_ERROR, _CIPHER, _TZ
     data_dir.mkdir(parents=True, exist_ok=True)
     _CIPHER, KEY_FROM_FILE = load_cipher(data_dir)
     _TZ, TZ_ERROR = _resolve_tz()
@@ -174,7 +175,14 @@ def init(data_dir: Path) -> None:
     with db() as c:
         c.execute("pragma journal_mode=wal")
         c.executescript(SCHEMA)
-        defaults = dict(DEFAULT_SETTINGS, cron=env("KEYTEST_CRON", DEFAULT_SETTINGS["cron"]))
+        cron, CRON_ERROR = env("KEYTEST_CRON", DEFAULT_SETTINGS["cron"]), None
+        try:
+            validate_cron(cron)
+        except ValueError as e:
+            CRON_ERROR = f"KEYTEST_CRON ignored ({e}); using {DEFAULT_SETTINGS['cron']!r}. Fix it in .env or in Settings."
+            log.warning(CRON_ERROR)
+            cron = DEFAULT_SETTINGS["cron"]
+        defaults = dict(DEFAULT_SETTINGS, cron=cron)
         for key, value in defaults.items():
             c.execute("insert or ignore into settings(key,value) values(?,?)",
                       (key, enc(value) if key in SECRET_SETTINGS else value))
@@ -311,6 +319,9 @@ async def call_provider(p: dict, prompt: str, max_tokens: int, timeout_s: float)
     except httpx.TransportError as e:
         latency = int((time.perf_counter() - start) * 1000)
         return CallResult(classify(None), None, "", None, None, latency, scrub(f"{type(e).__name__}: {e}", key))
+    except Exception as e:  # e.g. UnicodeEncodeError from a key pasted with a zero-width space
+        latency = int((time.perf_counter() - start) * 1000)
+        return CallResult("error", None, "", None, None, latency, scrub(f"{type(e).__name__}: {e}", key))
     latency = int((time.perf_counter() - start) * 1000)
     status = classify(resp.status_code, resp.text)
     if status != "ok":
@@ -367,11 +378,12 @@ def begin_run(trigger: str) -> int | None:
     global RUN_ACTIVE
     if RUN_ACTIVE:
         return None
-    RUN_ACTIVE = True
     with db() as c:
         total = c.execute("select count(*) from providers where enabled=1").fetchone()[0]
-        return c.execute("insert into runs(trigger,state,started_at,total,ok_count) values(?,?,?,?,0)",
-                         (trigger, "running", now_iso(), total)).lastrowid
+        rid = c.execute("insert into runs(trigger,state,started_at,total,ok_count) values(?,?,?,?,0)",
+                        (trigger, "running", now_iso(), total)).lastrowid
+    RUN_ACTIVE = True  # set after the insert: a DB error must not leave every later run refused
+    return rid
 
 
 def record_skipped(trigger: str) -> int:
@@ -713,6 +725,7 @@ BG_TASKS: set = set()
 @asynccontextmanager
 async def lifespan(_app):
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    logging.getLogger("httpx").setLevel(logging.WARNING)  # its INFO line prints webhook URLs and bot tokens
     init(DATA_DIR)
     task = asyncio.create_task(scheduler_loop())
     yield
@@ -937,8 +950,11 @@ def put_settings(s: SettingsIn):
             validate_cron(data["cron"])
         except ValueError as e:
             raise HTTPException(422, str(e))
+    stored = read_secret("alert_targets")
+    if "alert_targets" in data and stored is None and not data["alert_targets"]:
+        del data["alert_targets"]  # GET showed [] because they are unreadable; keep them for when the right key returns
     if "alert_targets" in data:
-        old = {t.get("id"): t for t in json.loads(read_secret("alert_targets") or "[]")}
+        old = {t.get("id"): t for t in json.loads(stored or "[]")}
         targets = []
         for t in data["alert_targets"]:
             t["url"] = t["url"].strip()
@@ -974,7 +990,7 @@ def status():
     target = SCHED["target"]
     return {"running": RUN_ACTIVE, "next_run": target.isoformat() if target else None,
             "last_scheduled": dict(last) if last else None, "key_from_file": KEY_FROM_FILE,
-            "tz_error": TZ_ERROR, "last_alert_result": last_alert}
+            "tz_error": TZ_ERROR, "cron_error": CRON_ERROR, "last_alert_result": last_alert}
 
 
 @app.get("/api/export")

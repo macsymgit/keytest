@@ -209,6 +209,7 @@ async function loadStatus() {
     let html = "";
     if (s.key_from_file) html += '<div class="banner warn">Master key stored next to the DB. Set KEYTEST_SECRET_KEY in .env and restart; existing secrets stay readable.</div>';
     if (s.tz_error) html += `<div class="banner err">${esc(s.tz_error)}</div>`;
+    if (s.cron_error) html += `<div class="banner err">${esc(s.cron_error)}</div>`;
     $("#banners").innerHTML = html;
   } catch (e) { $("#next-run").textContent = "Status unavailable: " + e.message; }
 }
