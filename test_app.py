@@ -348,3 +348,49 @@ def test_failed_delivery_is_retried_next_run(tmp_path):                # interro
         hook_status[0] = status
         rid = app.begin_run("schedule"); asyncio.run(app.execute_run(rid)); asyncio.run(app.send_alerts(rid))
     assert len(sent) == 2
+
+
+# --- Task 7: scheduler ---
+
+def test_schedule_step_keeps_target_and_fires_once():
+    from datetime import datetime, timedelta, timezone
+    tz = timezone(timedelta(hours=8))
+    s = {"cron": None, "target": None}
+    t0 = datetime(2026, 12, 7, 13, 59, 0, tzinfo=tz)
+    assert app.schedule_step(s, t0, "0 * * * *", True) is False
+    assert s["target"] == datetime(2026, 12, 7, 14, 0, tzinfo=tz)
+    assert app.schedule_step(s, t0 + timedelta(seconds=30), "0 * * * *", True) is False
+    assert s["target"] == datetime(2026, 12, 7, 14, 0, tzinfo=tz)        # did not move
+    assert app.schedule_step(s, t0 + timedelta(seconds=61), "0 * * * *", True) is True
+    assert app.schedule_step(s, t0 + timedelta(seconds=62), "0 * * * *", True) is False
+    assert s["target"] == datetime(2026, 12, 7, 15, 0, tzinfo=tz)
+
+def test_schedule_step_cron_change_and_disable():
+    from datetime import datetime, timezone
+    s = {"cron": None, "target": None}; now = datetime(2026, 12, 7, 10, 0, 30, tzinfo=timezone.utc)
+    app.schedule_step(s, now, "0 * * * *", True)
+    app.schedule_step(s, now, "*/5 * * * *", True)
+    assert s["target"].minute == 5
+    assert app.schedule_step(s, now, "*/5 * * * *", False) is False and s["target"] is None
+
+def test_schedule_step_dst_fall_back_fires_once_per_slot():            # interrogate 1
+    from datetime import datetime, timedelta, timezone
+    from zoneinfo import ZoneInfo
+    ny = ZoneInfo("America/New_York")
+    start = datetime(2026, 11, 1, 4, 58, tzinfo=timezone.utc)          # 00:58 EDT, 2 min before the repeated hour
+    for cron, want in [("0 * * * *", 3), ("30 1 * * *", 2)]:           # 01:30 EDT and 01:30 EST are two real instants
+        s = {"cron": None, "target": None}
+        fires = sum(app.schedule_step(s, (start + timedelta(seconds=i)).astimezone(ny), cron, True)
+                    for i in range(0, 3 * 3600, 30))
+        assert fires == want, (cron, fires)
+
+@pytest.mark.parametrize("cron,ok", [
+    ("0 * * * *", True), ("*/5 9-17 * * 1-5", True),
+    ("* * * * * *", False),                        # interrogate 3: 6 fields = every second
+    ("0 0 30 2 *", False), ("0 0 31 2 *", False),  # interrogate 3: never fires
+    ("not a cron", False),
+])
+def test_validate_cron(cron, ok):
+    if ok: app.validate_cron(cron)
+    else:
+        with pytest.raises(ValueError): app.validate_cron(cron)

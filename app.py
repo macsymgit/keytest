@@ -16,6 +16,7 @@ from pathlib import Path
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import httpx
+from croniter import croniter
 from cryptography.fernet import Fernet, InvalidToken, MultiFernet
 
 log = logging.getLogger("keytest")
@@ -639,3 +640,54 @@ async def send_alerts(run_id: int) -> list[dict]:
 
 async def send_test_alert() -> list[dict]:
     return await _send_everywhere("keytest test alert", {"test": True})
+
+
+# --- scheduler (spec: "Scheduler") ---
+
+SCHED: dict = {"cron": None, "target": None}
+
+
+def validate_cron(cron: str) -> None:
+    if len(cron.split()) != 5:
+        raise ValueError("cron must have exactly 5 fields: minute hour day month weekday")
+    try:
+        if not croniter.is_valid(cron):
+            raise ValueError(f"invalid cron expression: {cron!r}")
+        croniter(cron, datetime.now(timezone.utc)).get_next(datetime)
+    except ValueError:
+        raise
+    except Exception as e:  # CroniterBadDateError etc.
+        raise ValueError(f"cron expression never fires: {cron!r}") from e
+
+
+def schedule_step(state: dict, now: datetime, cron: str, enabled: bool) -> bool:
+    """Compare instants via .timestamp(): same-ZoneInfo datetimes compare by wall clock and ignore fold (DST)."""
+    if not enabled:
+        state["target"] = None
+        return False
+    if cron != state["cron"] or state["target"] is None:
+        state["cron"] = cron
+        state["target"] = croniter(cron, now).get_next(datetime)
+        return False
+    if now.timestamp() >= state["target"].timestamp():
+        state["target"] = croniter(cron, now).get_next(datetime)
+        return True
+    return False
+
+
+async def scheduler_loop() -> None:
+    while True:
+        try:
+            now = datetime.now(local_tz())
+            if schedule_step(SCHED, now, get_setting("cron"), get_setting("schedule_enabled") == "1"):
+                rid = begin_run("schedule")
+                if rid is None:
+                    record_skipped("schedule")
+                    log.warning("scheduled run skipped: another run is in progress")
+                else:
+                    await execute_run(rid)
+                    await send_alerts(rid)
+        except Exception:
+            log.exception("scheduler pass failed")
+        target = SCHED["target"]
+        await asyncio.sleep(max(1, min(30, target.timestamp() - time.time())) if target else 30)
