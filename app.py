@@ -1,13 +1,18 @@
 """keytest: check which LLM API keys still work. Spec: docs/superpowers/specs/2026-12-07-keytest-design.md"""
+import asyncio
+import json
 import logging
 import os
 import re
 import sqlite3
+import time
 from contextlib import contextmanager
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+import httpx
 from cryptography.fernet import Fernet, InvalidToken, MultiFernet
 
 log = logging.getLogger("keytest")
@@ -208,3 +213,104 @@ def classify(http_status: int | None, body: str = "") -> str:
     if code >= 500:
         return "provider_down"
     return "error"
+
+
+# --- provider adapters (spec: "Provider adapters") ---
+
+PRESETS = [
+    {"name": "OpenAI", "kind": "openai", "base_url": "https://api.openai.com/v1"},
+    {"name": "Anthropic", "kind": "anthropic", "base_url": "https://api.anthropic.com/v1"},
+    {"name": "Gemini", "kind": "openai", "base_url": "https://generativelanguage.googleapis.com/v1beta/openai"},
+    {"name": "OpenRouter", "kind": "openai", "base_url": "https://openrouter.ai/api/v1"},
+    {"name": "Groq", "kind": "openai", "base_url": "https://api.groq.com/openai/v1"},
+    {"name": "DeepSeek", "kind": "openai", "base_url": "https://api.deepseek.com/v1"},
+    {"name": "Mistral", "kind": "openai", "base_url": "https://api.mistral.ai/v1"},
+    {"name": "Together", "kind": "openai", "base_url": "https://api.together.xyz/v1"},
+    {"name": "xAI", "kind": "openai", "base_url": "https://api.x.ai/v1"},
+    {"name": "Ollama", "kind": "openai", "base_url": "http://host.docker.internal:11434/v1"},
+]
+ANTHROPIC_VERSION = "2023-06-01"
+HTTP_TRANSPORT: httpx.AsyncBaseTransport | None = None  # tests swap in httpx.MockTransport
+
+
+@dataclass
+class CallResult:
+    status: str
+    http_status: int | None
+    text: str
+    input_tokens: int | None
+    output_tokens: int | None
+    latency_ms: int
+    error: str
+
+    @property
+    def ok(self) -> bool:
+        return self.status == "ok"
+
+
+def new_client(timeout_s: float) -> httpx.AsyncClient:
+    return httpx.AsyncClient(timeout=timeout_s, transport=HTTP_TRANSPORT)
+
+
+def scrub(text: str, key: str) -> str:
+    if key:
+        text = text.replace(key, mask(key))
+    return text[:500]
+
+
+def _headers(p: dict) -> dict:
+    key = p["api_key"]
+    if p["kind"] == "anthropic":
+        h = {"anthropic-version": ANTHROPIC_VERSION}
+        if key:
+            h["x-api-key"] = key
+        return h
+    return {"Authorization": f"Bearer {key}"} if key else {}
+
+
+def _parse_ok(kind: str, data: dict) -> tuple[str, int | None, int | None]:
+    usage = data.get("usage") or {}
+    if kind == "anthropic":
+        text = "".join(b.get("text", "") for b in data.get("content") or [] if b.get("type") == "text")
+        return text, usage.get("input_tokens"), usage.get("output_tokens")
+    choices = data.get("choices") or [{}]
+    text = (choices[0].get("message") or {}).get("content") or ""
+    return text, usage.get("prompt_tokens"), usage.get("completion_tokens")
+
+
+async def call_provider(p: dict, prompt: str, max_tokens: int, timeout_s: float) -> CallResult:
+    base, key, kind = p["base_url"].rstrip("/"), p["api_key"], p["kind"]
+    messages = [{"role": "user", "content": prompt}]
+    if kind == "anthropic":
+        url, body = f"{base}/messages", {"model": p["model"], "max_tokens": max_tokens, "messages": messages}
+    else:
+        url, body = f"{base}/chat/completions", {"model": p["model"], "max_tokens": max_tokens, "messages": messages}
+    start = time.perf_counter()
+    try:
+        async with new_client(timeout_s) as client:
+            start = time.perf_counter()
+            resp = await client.post(url, json=body, headers=_headers(p))
+            if kind != "anthropic" and resp.status_code == 400 and "max_completion_tokens" in resp.text:
+                body = {k: v for k, v in body.items() if k != "max_tokens"} | {"max_completion_tokens": max_tokens}
+                start = time.perf_counter()
+                resp = await client.post(url, json=body, headers=_headers(p))
+    except httpx.TransportError as e:
+        latency = int((time.perf_counter() - start) * 1000)
+        return CallResult(classify(None), None, "", None, None, latency, scrub(f"{type(e).__name__}: {e}", key))
+    latency = int((time.perf_counter() - start) * 1000)
+    status = classify(resp.status_code, resp.text)
+    if status != "ok":
+        return CallResult(status, resp.status_code, "", None, None, latency, scrub(resp.text, key))
+    try:
+        text, tin, tout = _parse_ok(kind, resp.json())
+    except (ValueError, AttributeError, TypeError, IndexError):
+        return CallResult("error", resp.status_code, "", None, None, latency,
+                          scrub("2xx response was not the expected JSON: " + resp.text, key))
+    return CallResult("ok", resp.status_code, scrub(text, key), tin, tout, latency, "")
+
+
+async def list_models(p: dict, timeout_s: float = 15) -> list[str]:
+    async with new_client(timeout_s) as client:
+        resp = await client.get(f"{p['base_url'].rstrip('/')}/models", headers=_headers(p))
+    resp.raise_for_status()
+    return sorted(m["id"] for m in resp.json()["data"])

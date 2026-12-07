@@ -8,6 +8,7 @@ import app
 def clean_env(monkeypatch):
     for name in ("KEYTEST_SECRET_KEY", "KEYTEST_PASSWORD", "KEYTEST_CRON", "TZ"):
         monkeypatch.delenv(name, raising=False)
+    app.HTTP_TRANSPORT = None
 
 
 # --- Task 1: storage, settings, encryption ---
@@ -115,3 +116,69 @@ def test_classify(code, body, want):
 
 def test_every_failure_status_has_hint():
     assert set(app.HINTS) == set(app.STATUS_ORDER)
+
+
+# --- Task 3: provider adapters ---
+
+def run_call(handler, kind="openai", base="https://x.test/v1", key="sk-KEY-1234567890"):
+    app.HTTP_TRANSPORT = httpx.MockTransport(handler)
+    p = {"kind": kind, "base_url": base, "api_key": key, "model": "m"}
+    return asyncio.run(app.call_provider(p, "hi?", 64, 5))
+
+def test_openai_ok_parses_text_and_tokens():
+    def h(req):
+        assert req.url.path == "/v1/chat/completions"
+        assert req.headers["authorization"] == "Bearer sk-KEY-1234567890"
+        assert json.loads(req.content)["max_tokens"] == 64
+        return httpx.Response(200, json={"choices":[{"message":{"content":"Paris"}}],
+                                         "usage":{"prompt_tokens":7,"completion_tokens":1}})
+    r = run_call(h)
+    assert (r.status, r.text, r.input_tokens, r.output_tokens) == ("ok", "Paris", 7, 1)
+
+def test_openai_empty_content_is_ok():
+    r = run_call(lambda q: httpx.Response(200, json={"choices":[{"message":{"content":None}}]}))
+    assert r.status == "ok" and r.text == ""
+
+def test_openai_retries_with_max_completion_tokens():
+    seen = []
+    def h(req):
+        body = json.loads(req.content); seen.append(body)
+        if "max_tokens" in body:
+            return httpx.Response(400, json={"error":{"message":"Unsupported parameter: 'max_tokens'. Use 'max_completion_tokens' instead."}})
+        return httpx.Response(200, json={"choices":[{"message":{"content":"ok"}}]})
+    assert run_call(h).status == "ok"
+    assert len(seen) == 2 and seen[1]["max_completion_tokens"] == 64
+
+def test_anthropic_ok():
+    def h(req):
+        assert req.url.path == "/v1/messages"
+        assert req.headers["x-api-key"] == "sk-KEY-1234567890"
+        assert req.headers["anthropic-version"] == "2023-06-01"
+        return httpx.Response(200, json={"content":[{"type":"text","text":"Hi"}],
+                                         "usage":{"input_tokens":5,"output_tokens":2}})
+    r = run_call(h, kind="anthropic")
+    assert (r.status, r.text, r.input_tokens, r.output_tokens) == ("ok", "Hi", 5, 2)
+
+def test_timeout_is_provider_down():
+    def h(req): raise httpx.ReadTimeout("slow", request=req)
+    r = run_call(h)
+    assert r.status == "provider_down" and r.http_status is None
+
+def test_error_text_scrubbed_of_key():
+    r = run_call(lambda q: httpx.Response(401, text="bad key sk-KEY-1234567890"))
+    assert r.status == "invalid_key" and "sk-KEY-1234567890" not in r.error and "sk-…7890" in r.error
+
+def test_trailing_slash_base_url():               # Review Focus 3
+    def h(req):
+        assert req.url.path == "/v1/chat/completions"
+        return httpx.Response(200, json={"choices":[{"message":{"content":"x"}}]})
+    assert run_call(h, base="https://x.test/v1/").status == "ok"
+
+def test_html_error_page():                      # Review Focus 4
+    r = run_call(lambda q: httpx.Response(502, text="<html>" + "x" * 5000 + "</html>"))
+    assert r.status == "provider_down" and len(r.error) <= 500
+
+def test_list_models():
+    app.HTTP_TRANSPORT = httpx.MockTransport(lambda q: httpx.Response(200, json={"data":[{"id":"b"},{"id":"a"}]}))
+    p = {"kind": "openai", "base_url": "https://x.test/v1", "api_key": "k", "model": ""}
+    assert asyncio.run(app.list_models(p)) == ["a", "b"]
