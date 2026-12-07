@@ -281,3 +281,70 @@ def test_deleted_provider_report_survives(tmp_path):
     with app.db() as c: c.execute("delete from providers where id=?", (pid,))
     assert app.build_report(rid)["ok"][0]["provider_name"] == "gone"
     assert pid not in app.provider_stats()
+
+
+# --- Task 6: alerts ---
+
+@pytest.mark.parametrize("last,recent,want", [
+    (None, ["ok"], (False, "ok")),
+    (None, ["invalid_key"], (True, "invalid_key")),
+    ("ok", ["invalid_key", "ok"], (True, "invalid_key")),
+    ("invalid_key", ["invalid_key", "invalid_key"], (False, "invalid_key")),
+    ("invalid_key", ["ok", "invalid_key"], (True, "ok")),
+    ("ok", ["provider_down", "ok"], (False, "ok")),
+    ("ok", ["provider_down", "provider_down"], (True, "provider_down")),
+    ("ok", ["rate_limited", "provider_down"], (False, "ok")),
+])
+def test_alert_decision(last, recent, want):
+    assert app.alert_decision(last, recent) == want
+
+def test_manual_run_does_not_swallow_change(tmp_path):
+    app.init(tmp_path); pid = add_provider("p", key="bad-key-0000000")
+    with app.db() as c: c.execute("update providers set last_alerted_status='ok' where id=?", (pid,))
+    sent = []
+    def h(req):
+        if req.url.host == "hooks.test": sent.append(json.loads(req.content)); return httpx.Response(200)
+        return ok_handler(req)
+    app.HTTP_TRANSPORT = httpx.MockTransport(h)
+    app.set_setting("alert_targets", json.dumps([{"id": "t1", "type": "slack", "url": "https://hooks.test/x"}]))
+    r1 = app.begin_run("manual"); asyncio.run(app.execute_run(r1))   # manual: no alert
+    r2 = app.begin_run("schedule"); asyncio.run(app.execute_run(r2))
+    out = asyncio.run(app.send_alerts(r2))
+    assert len(sent) == 1 and "invalid_key" in sent[0]["text"] and out[0]["ok"]
+
+def test_failed_target_does_not_raise(tmp_path):
+    app.init(tmp_path); add_provider("p", key="bad-key-0000000")
+    def h(req):
+        if req.url.host == "hooks.test": return httpx.Response(500)
+        return ok_handler(req)
+    app.HTTP_TRANSPORT = httpx.MockTransport(h)
+    app.set_setting("alert_targets", json.dumps([{"id": "t1", "type": "discord", "url": "https://hooks.test/x"}]))
+    rid = app.begin_run("schedule"); asyncio.run(app.execute_run(rid))
+    out = asyncio.run(app.send_alerts(rid))
+    assert out[0]["ok"] is False and out[0]["error"]
+
+def test_alert_error_never_contains_url(tmp_path):                     # interrogate 4
+    app.init(tmp_path); add_provider("p", key="bad-key-0000000")
+    def h(req):
+        if req.url.host == "hooks.test": return httpx.Response(404)
+        return ok_handler(req)
+    app.HTTP_TRANSPORT = httpx.MockTransport(h)
+    app.set_setting("alert_targets", json.dumps([{"id": "t1", "type": "slack", "url": "https://hooks.test/T000/XXXXSECRET"}]))
+    rid = app.begin_run("schedule"); asyncio.run(app.execute_run(rid))
+    out = asyncio.run(app.send_alerts(rid))
+    assert out[0]["error"] == "HTTP 404 Not Found"
+    assert "XXXXSECRET" not in app.get_setting("last_alert_result")
+
+def test_failed_delivery_is_retried_next_run(tmp_path):                # interrogate 8
+    app.init(tmp_path); add_provider("p", key="bad-key-0000000")
+    hook_status = [500]; sent = []
+    def h(req):
+        if req.url.host == "hooks.test":
+            sent.append(1); return httpx.Response(hook_status[0])
+        return ok_handler(req)
+    app.HTTP_TRANSPORT = httpx.MockTransport(h)
+    app.set_setting("alert_targets", json.dumps([{"id": "t1", "type": "slack", "url": "https://hooks.test/x"}]))
+    for status in (500, 200, 200):                 # fails, then retried and delivered, then quiet
+        hook_status[0] = status
+        rid = app.begin_run("schedule"); asyncio.run(app.execute_run(rid)); asyncio.run(app.send_alerts(rid))
+    assert len(sent) == 2

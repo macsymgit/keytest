@@ -5,10 +5,12 @@ import logging
 import os
 import random
 import re
+import smtplib
 import sqlite3
 import time
 from contextlib import contextmanager
 from dataclasses import dataclass
+from email.message import EmailMessage
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -510,3 +512,130 @@ def report_markdown(run_id: int) -> str:
             lines.append(f"| {r['provider_name']} | {r['model']} | {r['latency_ms']} | "
                          f"{r['input_tokens'] or '-'}/{r['output_tokens'] or '-'} | {reply} |")
     return "\n".join(lines) + "\n"
+
+
+# --- alerts (spec: "Alerts") ---
+
+TRANSIENT = {"rate_limited", "provider_down"}
+ALERT_TYPES = ("slack", "discord", "telegram", "webhook")
+
+
+def alert_decision(last_alerted: str | None, recent: list[str]) -> tuple[bool, str | None]:
+    new = recent[0]
+    if new == last_alerted:
+        return False, last_alerted
+    if new in TRANSIENT and (len(recent) < 2 or recent[1] != new):
+        return False, last_alerted
+    if last_alerted is None and new == "ok":
+        return False, "ok"
+    return True, new
+
+
+def _target_label(t: dict) -> str:
+    return f"{t.get('type', '?')} {mask(t.get('url', ''))}"
+
+
+async def deliver(target: dict, text: str, report: dict) -> str:
+    """Returns "" on success, else an error string that never contains the URL (it holds the secret)."""
+    kind, url = target.get("type"), target.get("url", "")
+    if kind == "slack":
+        post_url, payload = url, {"text": text}
+    elif kind == "discord":
+        post_url, payload = url, {"content": text}
+    elif kind == "telegram":
+        post_url, payload = url.rstrip("/") + "/sendMessage", {"chat_id": target.get("chat_id", ""), "text": text}
+    elif kind == "webhook":
+        post_url, payload = url, report
+    else:
+        return f"unknown target type {kind!r}"
+    try:
+        async with new_client(15) as client:
+            resp = await client.post(post_url, json=payload)
+    except Exception as e:
+        log.warning("alert to %s failed: %s", _target_label(target), type(e).__name__)
+        return type(e).__name__
+    if 200 <= resp.status_code < 300:
+        return ""
+    err = f"HTTP {resp.status_code} {resp.reason_phrase}".strip()
+    log.warning("alert to %s failed: %s", _target_label(target), err)
+    return err
+
+
+def send_email(text: str) -> None:
+    host = get_setting("smtp_host")
+    if not host:
+        return
+    password = read_secret("smtp_password")
+    if password is None:
+        raise RuntimeError("cannot decrypt SMTP password, re-enter it")
+    msg = EmailMessage()
+    msg["Subject"], msg["From"], msg["To"] = "keytest alert", get_setting("smtp_from"), get_setting("smtp_to")
+    msg.set_content(text)
+    port = int(get_setting("smtp_port") or 587)
+    smtp_cls = smtplib.SMTP_SSL if port == 465 else smtplib.SMTP
+    with smtp_cls(host, port, timeout=30) as s:
+        if port != 465:
+            s.starttls()
+        user = get_setting("smtp_user")
+        if user:
+            s.login(user, password)
+        s.send_message(msg)
+
+
+async def _send_everywhere(text: str, report: dict) -> list[dict]:
+    raw = read_secret("alert_targets")
+    if raw is None:
+        out = [{"target": "alert targets", "ok": False, "error": "cannot decrypt alert targets, re-enter them"}]
+        targets = []
+    else:
+        out, targets = [], json.loads(raw or "[]")
+    for t in targets:
+        err = await deliver(t, text, report)
+        out.append({"target": _target_label(t), "ok": not err, "error": err})
+    if get_setting("smtp_host"):
+        try:
+            await asyncio.to_thread(send_email, text)
+            out.append({"target": "email", "ok": True, "error": ""})
+        except Exception as e:
+            msg = str(e) if isinstance(e, RuntimeError) else type(e).__name__
+            log.warning("alert email failed: %s", msg)
+            out.append({"target": "email", "ok": False, "error": msg})
+    set_setting("last_alert_result", json.dumps({"at": now_iso(), "results": out}))
+    return out
+
+
+async def send_alerts(run_id: int) -> list[dict]:
+    report = build_report(run_id)
+    with db() as c:
+        rows = c.execute("select distinct r.provider_id, p.name, p.last_alerted_status from results r "
+                         "join providers p on p.id = r.provider_id where r.run_id=?", (run_id,)).fetchall()
+        recent = {r["provider_id"]: [x["status"] for x in c.execute(
+            "select status from results where provider_id=? order by created_at desc, id desc limit 2",
+            (r["provider_id"],))] for r in rows}
+    if get_setting("alert_policy") == "every_failure":
+        failed = [r for g in report["groups"] for r in g["results"]]
+        if not failed:
+            return []
+        lines = [f"{r['provider_name']}: {r['status']}" for r in failed]
+        return await _send_everywhere("keytest: failing keys\n" + "\n".join(lines), report)
+    lines, updates = [], {}
+    for r in rows:
+        send, new_last = alert_decision(r["last_alerted_status"], recent[r["provider_id"]])
+        if new_last != r["last_alerted_status"]:
+            updates[r["provider_id"]] = new_last
+        if send:
+            lines.append(f"{r['name']} recovered (was {r['last_alerted_status']})" if new_last == "ok"
+                         else f"{r['name']}: {r['last_alerted_status'] or 'new'} → {new_last}")
+    out = []
+    if lines:
+        out = await _send_everywhere("keytest: status changes\n" + "\n".join(lines), report)
+    delivered = not lines or not out or any(o["ok"] for o in out)
+    if delivered:
+        with db() as c:
+            for pid, status in updates.items():
+                c.execute("update providers set last_alerted_status=? where id=?", (status, pid))
+    return out
+
+
+async def send_test_alert() -> list[dict]:
+    return await _send_everywhere("keytest test alert", {"test": True})
