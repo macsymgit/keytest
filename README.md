@@ -49,6 +49,8 @@ python app.py check   # one run: prints the report, sends alerts, exits 1 if any
 python app.py serve   # the web app on port 8000 (what the container runs)
 ```
 
+On Windows without Docker, `.\run.ps1` loads `.env` and runs the web app from `.venv` on `127.0.0.1:$KEYTEST_PORT` (create the venv first: `python -m venv .venv` then `.venv\Scripts\pip install -r requirements.txt`). Run it from PowerShell, not Git Bash, which drops `TZ` before Python starts. If scripts are blocked, use `powershell -ExecutionPolicy Bypass -File .\run.ps1`.
+
 `check` uses the same `data/` folder. The run lock lives in the server process, so `check` does not see a run the server is doing at the same time, and two overlapping runs can send duplicate alerts. Run `check` when the server is stopped, or use the GUI or API when it is running.
 
 ## Proxies
