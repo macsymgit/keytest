@@ -451,3 +451,62 @@ async def test_single(provider_id: int) -> dict:
     _finish_run(run_id)
     with db() as c:
         return dict(c.execute("select * from results where id=?", (result_id,)).fetchone())
+
+
+# --- history and reports ---
+
+def provider_stats() -> dict[int, dict]:
+    cutoff = (datetime.now(timezone.utc) - timedelta(days=30)).isoformat(timespec="seconds")
+    out = {}
+    with db() as c:
+        ids = [r["id"] for r in c.execute("select id from providers")]
+        for pid in ids:
+            rows = c.execute("select status, created_at from results where provider_id=? order by created_at desc, id desc",
+                             (pid,)).fetchall()
+            stats = {"status": None, "since": None, "uptime_30d": None}
+            if rows:
+                stats["status"] = rows[0]["status"]
+                for r in rows:
+                    if r["status"] != stats["status"]:
+                        break
+                    stats["since"] = r["created_at"]
+                recent = [r["status"] for r in rows if r["created_at"] >= cutoff]
+                if recent:
+                    stats["uptime_30d"] = round(100 * recent.count("ok") / len(recent), 1)
+            out[pid] = stats
+    return out
+
+
+def build_report(run_id: int) -> dict:
+    with db() as c:
+        run = c.execute("select * from runs where id=?", (run_id,)).fetchone()
+        if run is None:
+            raise KeyError(run_id)
+        results = [dict(r) for r in c.execute("select * from results where run_id=? order by id", (run_id,))]
+    groups = [{"status": s, "hint": HINTS[s], "results": [r for r in results if r["status"] == s]}
+              for s in STATUS_ORDER]
+    ok = sorted((r for r in results if r["status"] == "ok"), key=lambda r: r["latency_ms"] or 0)
+    return {"run": dict(run), "groups": [g for g in groups if g["results"]], "ok": ok}
+
+
+def report_markdown(run_id: int) -> str:
+    rep = build_report(run_id)
+    run = rep["run"]
+    lines = [f"# keytest run {run['id']}", "",
+             f"- Trigger: {run['trigger']} · State: {run['state']} · Started (UTC): {run['started_at']}",
+             f"- OK: {run['ok_count']}/{run['total']}",
+             f"- Prompt ({run['prompt_source']}): {run['prompt'] or ''}", ""]
+    for g in rep["groups"]:
+        lines += [f"## {g['status']} ({len(g['results'])})", "", g["hint"], ""]
+        for r in g["results"]:
+            lines.append(f"- **{r['provider_name']}** ({r['model']}) HTTP {r['http_status'] or '-'}: "
+                         f"`{(r['error_text'] or '').replace('`', chr(39))[:200]}`")
+        lines.append("")
+    if rep["ok"]:
+        lines += [f"## ok ({len(rep['ok'])})", "", "| Provider | Model | Latency ms | Tokens in/out | Reply |",
+                  "|---|---|---|---|---|"]
+        for r in rep["ok"]:
+            reply = (r["response_text"] or "").replace("|", "\|").replace("\n", " ")[:120]
+            lines.append(f"| {r['provider_name']} | {r['model']} | {r['latency_ms']} | "
+                         f"{r['input_tokens'] or '-'}/{r['output_tokens'] or '-'} | {reply} |")
+    return "\n".join(lines) + "\n"

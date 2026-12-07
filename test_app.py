@@ -245,3 +245,39 @@ def test_prune(tmp_path):
     app.prune(90)
     with app.db() as c:
         assert c.execute("select count(*) from runs").fetchone()[0] == 0
+
+
+# --- Task 5: history stats and reports ---
+
+def add_result(run_id, pid, name, status, ts):
+    with app.db() as c:
+        c.execute("insert into results(run_id,provider_id,provider_name,model,status,created_at) values(?,?,?,?,?,?)",
+                  (run_id, pid, name, "m", status, ts))
+
+def test_stats_streak_and_uptime(tmp_path):
+    app.init(tmp_path); pid = add_provider("p")
+    from datetime import datetime, timedelta, timezone
+    now = datetime.now(timezone.utc)
+    t = {h: (now - timedelta(hours=h)).isoformat(timespec="seconds") for h in (1, 2, 3, 4)}
+    for h, s in [(4, "ok"), (3, "invalid_key"), (2, "invalid_key"), (1, "invalid_key")]:
+        add_result(1, pid, "p", s, t[h])
+    st = app.provider_stats()[pid]
+    assert st["status"] == "invalid_key" and st["since"] == t[3] and st["uptime_30d"] == 25.0
+
+def test_report_groups_failures_first(tmp_path):
+    app.init(tmp_path); app.HTTP_TRANSPORT = httpx.MockTransport(ok_handler)
+    add_provider("good"); add_provider("broken", key="bad-key-0000000")
+    rid = app.begin_run("manual"); asyncio.run(app.execute_run(rid))
+    rep = app.build_report(rid)
+    assert [g["status"] for g in rep["groups"]] == ["invalid_key"]
+    assert [r["provider_name"] for r in rep["ok"]] == ["good"]
+    md = app.report_markdown(rid)
+    assert "broken" in md and "good" in md and app.HINTS["invalid_key"] in md
+
+def test_deleted_provider_report_survives(tmp_path):
+    app.init(tmp_path); app.HTTP_TRANSPORT = httpx.MockTransport(ok_handler)
+    pid = add_provider("gone")
+    rid = app.begin_run("manual"); asyncio.run(app.execute_run(rid))
+    with app.db() as c: c.execute("delete from providers where id=?", (pid,))
+    assert app.build_report(rid)["ok"][0]["provider_name"] == "gone"
+    assert pid not in app.provider_stats()
