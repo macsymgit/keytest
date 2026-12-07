@@ -186,6 +186,25 @@ def test_responses_max_output_tokens_floor():
     assert asyncio.run(app.call_provider(p, "hi?", 8, 5)).status == "ok"
     assert seen == [16]                         # the Responses API rejects values below 16
 
+def _sent_bodies(kind, effort):
+    seen = []
+    def h(req):
+        seen.append(json.loads(req.content))
+        return httpx.Response(200, json={"choices":[{"message":{"content":"x"}}], "content":[], "output":[]})
+    app.HTTP_TRANSPORT = httpx.MockTransport(h)
+    p = {"kind": kind, "base_url": "https://x.test/v1", "api_key": "k", "model": "m", "reasoning_effort": effort}
+    assert asyncio.run(app.call_provider(p, "hi?", 64, 5)).status == "ok"
+    return seen[0]
+
+def test_reasoning_effort_sent_per_api_shape():
+    assert _sent_bodies("openai", "low")["reasoning_effort"] == "low"
+    assert _sent_bodies("openai-responses", "high")["reasoning"] == {"effort": "high"}
+    for kind in ("openai", "openai-responses", "anthropic"):
+        body = _sent_bodies(kind, None)
+        assert "reasoning_effort" not in body and "reasoning" not in body
+    body = _sent_bodies("anthropic", "low")          # the Messages API has no such field
+    assert "reasoning_effort" not in body and "reasoning" not in body
+
 def test_timeout_is_provider_down():
     def h(req): raise httpx.ReadTimeout("slow", request=req)
     r = run_call(h)
@@ -265,6 +284,22 @@ def test_provider_max_tokens_survives_export_import(tmp_path):
     app.init(tmp_path / "other"); c.post("/api/import", json=exp)
     assert c.get("/api/providers").json()[0]["max_tokens"] == 700
 
+def test_provider_reasoning_effort_saved_and_sent(tmp_path):
+    app.init(tmp_path); seen = []; c = client()
+    def h(req):
+        seen.append(json.loads(req.content)); return httpx.Response(200, json={"choices":[{"message":{"content":"x"}}]})
+    app.HTTP_TRANSPORT = httpx.MockTransport(h)
+    pid = c.post("/api/providers", json={"name":"r","kind":"openai","base_url":"https://x.test/v1","api_key":"k","model":"m",
+                                         "reasoning_effort":"low"}).json()["id"]
+    assert c.get("/api/providers").json()[0]["reasoning_effort"] == "low"
+    assert c.post(f"/api/providers/{pid}/test").json()["status"] == "ok" and seen[-1]["reasoning_effort"] == "low"
+    exp = c.get("/api/export").json(); assert exp["providers"][0]["reasoning_effort"] == "low"
+    c.put(f"/api/providers/{pid}", json={"name":"r","kind":"openai","base_url":"https://x.test/v1","model":"m","reasoning_effort":None})
+    assert c.get("/api/providers").json()[0]["reasoning_effort"] is None
+    assert c.post("/api/providers", json={"name":"z","kind":"openai","base_url":"https://x.test/v1","reasoning_effort":"turbo"}).status_code == 422
+    app.init(tmp_path / "other"); c.post("/api/import", json=exp)
+    assert c.get("/api/providers").json()[0]["reasoning_effort"] == "low"
+
 def test_old_database_gains_max_tokens_column(tmp_path):
     con = sqlite3.connect(tmp_path / "keytest.db")   # providers table as created before per-provider max_tokens
     con.execute("create table providers(id integer primary key, name text unique not null, kind text not null,"
@@ -274,7 +309,8 @@ def test_old_database_gains_max_tokens_column(tmp_path):
     con.execute("insert into providers(name,kind,base_url,created_at,updated_at) values('old','openai','https://x.test/v1','t','t')")
     con.commit(); con.close()
     app.init(tmp_path); app.init(tmp_path)        # twice: the upgrade must be idempotent
-    assert client().get("/api/providers").json()[0]["max_tokens"] is None
+    p = client().get("/api/providers").json()[0]
+    assert p["max_tokens"] is None and p["reasoning_effort"] is None
 
 def test_second_begin_refused(tmp_path):
     app.init(tmp_path)
@@ -542,7 +578,7 @@ def test_import_export_roundtrip(tmp_path):
     app.init(tmp_path); c = client()
     data = {"providers": [{"name":"g","kind":"openai","base_url":"https://x.test/v1","api_key":"k-123456789012","model":"m","enabled":True}]}
     assert c.post("/api/import", json=data).json() == {"imported": 1}
-    assert c.get("/api/export").json() == {"providers": [dict(data["providers"][0], max_tokens=None)]}  # older exports lack max_tokens
+    assert c.get("/api/export").json() == {"providers": [dict(data["providers"][0], max_tokens=None, reasoning_effort=None)]}  # older exports lack max_tokens
 
 
 def test_unconfigured_targets_survive_master_key_change(tmp_path, monkeypatch):   # found in Task 9 browser check

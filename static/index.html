@@ -148,6 +148,7 @@
         <button type="button" class="btn" id="fetch-models">Fetch models</button></div>
       <div class="field-err" id="err-models"></div>
       <label for="e-max">Max tokens</label><input id="e-max" type="number" min="1" max="4096" placeholder="blank = default from Settings">
+      <label for="e-effort">Reasoning effort</label><select id="e-effort"><option value="">not sent</option><option>none</option><option>minimal</option><option>low</option><option>medium</option><option>high</option><option>xhigh</option></select>
       <label for="e-enabled">Enabled</label><input type="checkbox" id="e-enabled" checked>
     </div>
     <p class="err-text" id="err-edit"></p>
@@ -282,6 +283,7 @@ function openEdit(p) {
   $("#e-preset").value = ""; $("#e-name").value = p?.name || ""; $("#e-kind").value = p?.kind || "openai";
   $("#e-base").value = p?.base_url || ""; $("#e-key").value = ""; $("#e-model").value = p?.model || "";
   $("#e-enabled").checked = p ? p.enabled : true; $("#e-max").value = p?.max_tokens ?? "";
+  $("#e-effort").value = p?.reasoning_effort ?? "";
   $("#e-key").placeholder = p ? "blank = keep current key" : "API key (blank for Ollama)";
   $("#e-models").innerHTML = ""; $("#err-models").textContent = ""; $("#err-edit").textContent = "";
   $("#delete-btn").hidden = !p;
@@ -301,7 +303,8 @@ $("#edit-form").addEventListener("submit", async (ev) => {
   ev.preventDefault();
   const body = {name: $("#e-name").value, kind: $("#e-kind").value, base_url: $("#e-base").value,
                 api_key: $("#e-key").value, model: $("#e-model").value, enabled: $("#e-enabled").checked,
-                max_tokens: $("#e-max").value ? Number($("#e-max").value) : null};
+                max_tokens: $("#e-max").value ? Number($("#e-max").value) : null,
+                reasoning_effort: $("#e-effort").value || null};
   try {
     if (editing) await api(`/api/providers/${editing.id}`, {method: "PUT", json: body});
     else await api("/api/providers", {method: "POST", json: body});

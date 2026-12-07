@@ -177,6 +177,7 @@ Edit dialog: preset ▾ | name | kind ▾ | base URL | key (blank = keep) | mode
 ```
 - **Runs & Reports**: a list of runs (time, trigger, ok/total). Opening a run shows the report: failures first, grouped by status with a "what to do" hint, then OK providers with latency and tokens, and the prompt plus each reply. There is a "Download .md" button.
 - **Provider max tokens**: each provider may set its own `max_tokens` (1–4096, blank = the setting). Reasoning models need more, because hidden reasoning counts toward the limit. Older databases gain the column on startup; exports carry it, and older exports without it import as blank.
+- **Provider reasoning effort**: optional per provider (`none`, `minimal`, `low`, `medium`, `high`, `xhigh`; blank = not sent). Sent as `reasoning_effort` on chat completions and as `reasoning.effort` on the Responses API; never sent to the Anthropic Messages API. Same upgrade, export and import rules as max tokens.
 - **Settings**: cron + enabled, prompt mode and generator provider, default max_tokens, timeout, concurrency, retention, alert targets with "Send test alert", SMTP.
 
 ## Security

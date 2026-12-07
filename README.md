@@ -17,7 +17,7 @@ Open <http://127.0.0.1:8000>. Click **+ Add**, pick a preset, paste the key, pic
 
 The default schedule runs every hour. Change it under **Settings**.
 
-Each test allows 64 output tokens by default (**Settings → Default max tokens**). A provider can set its own **Max tokens** in its edit dialog: reasoning models such as EXAONE spend tokens on hidden reasoning first and return an empty reply when the limit runs out, so give them 1024 or more.
+Each test allows 64 output tokens by default (**Settings → Default max tokens**). A provider can set its own **Max tokens** in its edit dialog: reasoning models such as EXAONE spend tokens on hidden reasoning first and return an empty reply when the limit runs out, so give them 1024 or more, or set the provider's **Reasoning effort** to `low` so it thinks less. Reasoning effort is sent only when set, and only to the OpenAI-compatible and Responses API kinds.
 
 ## What each status means
 
