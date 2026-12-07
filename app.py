@@ -3,12 +3,13 @@ import asyncio
 import json
 import logging
 import os
+import random
 import re
 import sqlite3
 import time
 from contextlib import contextmanager
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -314,3 +315,139 @@ async def list_models(p: dict, timeout_s: float = 15) -> list[str]:
         resp = await client.get(f"{p['base_url'].rstrip('/')}/models", headers=_headers(p))
     resp.raise_for_status()
     return sorted(m["id"] for m in resp.json()["data"])
+
+
+# --- check runner (spec: "Check runner") ---
+
+BUILTIN_PROMPTS = [
+    "What is the capital of Australia?", "Name a prime number between 50 and 60.",
+    "What colour do you get by mixing blue and yellow?", "How many legs does a spider have?",
+    "What is the boiling point of water in Fahrenheit?", "Who wrote 'Pride and Prejudice'?",
+    "What is 17 times 3?", "Name one planet with rings.", "What is the chemical symbol for gold?",
+    "Which ocean is the largest?", "What year did the first person walk on the Moon?",
+    "Give a synonym for 'quick'.", "What is the square root of 144?", "Name a mammal that can fly.",
+    "What language is spoken in Brazil?", "How many minutes are in a day?",
+    "What is the tallest mountain on Earth?", "Name a famous painting by Leonardo da Vinci.",
+    "What gas do plants absorb from the air?", "What is the freezing point of water in Celsius?",
+    "Which planet is closest to the Sun?", "What is the plural of 'mouse'?",
+    "How many sides does a hexagon have?", "Name a musical instrument with keys.",
+    "What is the largest desert in the world?", "Who painted 'The Starry Night'?",
+    "What is the main ingredient of guacamole?", "Name a country in South America.",
+    "What is H2O commonly called?", "How many continents are there?",
+]
+GENERATE_INSTRUCTION = "Write one short, random, interesting question. Reply with the question only."
+RUN_ACTIVE = False
+
+
+def provider_secret(row) -> str | None:
+    try:
+        return dec(row["api_key_enc"])
+    except InvalidToken:
+        return None
+
+
+def _provider_dict(row, key: str) -> dict:
+    return {"kind": row["kind"], "base_url": row["base_url"], "api_key": key, "model": row["model"]}
+
+
+def begin_run(trigger: str) -> int | None:
+    global RUN_ACTIVE
+    if RUN_ACTIVE:
+        return None
+    RUN_ACTIVE = True
+    with db() as c:
+        total = c.execute("select count(*) from providers where enabled=1").fetchone()[0]
+        return c.execute("insert into runs(trigger,state,started_at,total,ok_count) values(?,?,?,?,0)",
+                         (trigger, "running", now_iso(), total)).lastrowid
+
+
+def record_skipped(trigger: str) -> int:
+    ts = now_iso()
+    with db() as c:
+        return c.execute("insert into runs(trigger,state,started_at,finished_at,total,ok_count) values(?,?,?,?,0,0)",
+                         (trigger, "skipped", ts, ts)).lastrowid
+
+
+async def pick_prompt() -> tuple[str, str]:
+    if get_setting("prompt_mode") != "generate":
+        return random.choice(BUILTIN_PROMPTS), "builtin"
+    pid = get_setting("prompt_provider_id")
+    with db() as c:
+        row = c.execute("select * from providers where id=?", (pid,)).fetchone() if pid.isdigit() else None
+    key = provider_secret(row) if row else None
+    if key is not None:
+        r = await call_provider(_provider_dict(row, key), GENERATE_INSTRUCTION,
+                                int(get_setting("max_tokens")), float(get_setting("timeout_s")))
+        if r.ok and r.text.strip():
+            return r.text.strip()[:300], "generated"
+    return random.choice(BUILTIN_PROMPTS), "fallback"
+
+
+async def _check_one(row, prompt: str, max_tokens: int, timeout_s: float) -> CallResult:
+    key = provider_secret(row)
+    if key is None:
+        return CallResult("error", None, "", None, None, 0, "cannot decrypt key, re-enter it")
+    return await call_provider(_provider_dict(row, key), prompt, max_tokens, timeout_s)
+
+
+def _save_result(run_id: int, row, r: CallResult) -> int:
+    with db() as c:
+        return c.execute(
+            "insert into results(run_id,provider_id,provider_name,model,status,http_status,latency_ms,input_tokens,"
+            "output_tokens,response_text,error_text,created_at) values(?,?,?,?,?,?,?,?,?,?,?,?)",
+            (run_id, row["id"], row["name"], row["model"], r.status, r.http_status, r.latency_ms, r.input_tokens,
+             r.output_tokens, r.text[:500], r.error[:500], now_iso())).lastrowid
+
+
+def _finish_run(run_id: int, state: str = "done") -> None:
+    with db() as c:
+        ok = c.execute("select count(*) from results where run_id=? and status='ok'", (run_id,)).fetchone()[0]
+        c.execute("update runs set state=?, finished_at=?, ok_count=? where id=?", (state, now_iso(), ok, run_id))
+
+
+def prune(retention_days: int) -> None:
+    cutoff = (datetime.now(timezone.utc) - timedelta(days=retention_days)).isoformat(timespec="seconds")
+    with db() as c:
+        c.execute("delete from results where created_at < ?", (cutoff,))
+        c.execute("delete from runs where started_at < ?", (cutoff,))
+
+
+async def execute_run(run_id: int) -> None:
+    global RUN_ACTIVE
+    try:
+        max_tokens, timeout_s = int(get_setting("max_tokens")), float(get_setting("timeout_s"))
+        sem = asyncio.Semaphore(int(get_setting("concurrency")))
+        prompt, source = await pick_prompt()
+        with db() as c:
+            c.execute("update runs set prompt=?, prompt_source=? where id=?", (prompt, source, run_id))
+            rows = c.execute("select * from providers where enabled=1 order by id").fetchall()
+
+        async def one(row):
+            async with sem:
+                r = await _check_one(row, prompt, max_tokens, timeout_s)
+            _save_result(run_id, row, r)
+
+        await asyncio.gather(*(one(row) for row in rows))
+        _finish_run(run_id)
+        prune(int(get_setting("retention_days")))
+    except Exception:
+        log.exception("run %s failed", run_id)
+        _finish_run(run_id, "aborted")
+    finally:
+        RUN_ACTIVE = False
+
+
+async def test_single(provider_id: int) -> dict:
+    with db() as c:
+        row = c.execute("select * from providers where id=?", (provider_id,)).fetchone()
+    if row is None:
+        raise KeyError(provider_id)
+    prompt, source = await pick_prompt()
+    with db() as c:
+        run_id = c.execute("insert into runs(trigger,state,prompt,prompt_source,started_at,total,ok_count)"
+                           " values('single','running',?,?,?,1,0)", (prompt, source, now_iso())).lastrowid
+    r = await _check_one(row, prompt, int(get_setting("max_tokens")), float(get_setting("timeout_s")))
+    result_id = _save_result(run_id, row, r)
+    _finish_run(run_id)
+    with db() as c:
+        return dict(c.execute("select * from results where id=?", (result_id,)).fetchone())

@@ -9,6 +9,7 @@ def clean_env(monkeypatch):
     for name in ("KEYTEST_SECRET_KEY", "KEYTEST_PASSWORD", "KEYTEST_CRON", "TZ"):
         monkeypatch.delenv(name, raising=False)
     app.HTTP_TRANSPORT = None
+    app.RUN_ACTIVE = False
 
 
 # --- Task 1: storage, settings, encryption ---
@@ -182,3 +183,65 @@ def test_list_models():
     app.HTTP_TRANSPORT = httpx.MockTransport(lambda q: httpx.Response(200, json={"data":[{"id":"b"},{"id":"a"}]}))
     p = {"kind": "openai", "base_url": "https://x.test/v1", "api_key": "k", "model": ""}
     assert asyncio.run(app.list_models(p)) == ["a", "b"]
+
+
+# --- Task 4: check runner ---
+
+def add_provider(name, key="sk-KEY-1234567890", enabled=1, kind="openai"):
+    with app.db() as c:
+        return c.execute("insert into providers(name,kind,base_url,api_key_enc,model,enabled,created_at,updated_at)"
+                         " values(?,?,?,?,?,?,?,?)", (name, kind, "https://x.test/v1", app.enc(key), "m",
+                         enabled, app.now_iso(), app.now_iso())).lastrowid
+
+def ok_handler(req):
+    if "bad" in req.headers.get("authorization", ""):
+        return httpx.Response(401, text="nope")
+    return httpx.Response(200, json={"choices":[{"message":{"content":"fine"}}]})
+
+def test_run_saves_results_and_finishes(tmp_path):
+    app.init(tmp_path); app.HTTP_TRANSPORT = httpx.MockTransport(ok_handler)
+    add_provider("good"); add_provider("broken", key="bad-key-0000000"); add_provider("off", enabled=0)
+    rid = app.begin_run("manual")
+    asyncio.run(app.execute_run(rid))
+    with app.db() as c:
+        run = c.execute("select * from runs where id=?", (rid,)).fetchone()
+        st = dict(c.execute("select provider_name,status from results where run_id=?", (rid,)).fetchall())
+    assert run["state"] == "done" and run["total"] == 2 and run["ok_count"] == 1
+    assert st == {"good": "ok", "broken": "invalid_key"} and run["prompt_source"] == "builtin"
+    assert app.RUN_ACTIVE is False
+
+def test_second_begin_refused(tmp_path):
+    app.init(tmp_path)
+    assert app.begin_run("manual") is not None and app.begin_run("manual") is None
+
+def test_undecryptable_key_is_error_without_http(tmp_path, monkeypatch):
+    monkeypatch.setenv("KEYTEST_SECRET_KEY", Fernet.generate_key().decode())   # env key A, no key file
+    app.init(tmp_path); add_provider("p")
+    monkeypatch.setenv("KEYTEST_SECRET_KEY", Fernet.generate_key().decode()); app.init(tmp_path)
+    app.HTTP_TRANSPORT = httpx.MockTransport(lambda q: pytest.fail("no HTTP call expected"))
+    rid = app.begin_run("manual"); asyncio.run(app.execute_run(rid))
+    with app.db() as c:
+        r = c.execute("select status,error_text from results").fetchone()
+    assert r["status"] == "error" and "cannot decrypt key" in r["error_text"]
+
+def test_generate_prompt_falls_back(tmp_path):
+    app.init(tmp_path); pid = add_provider("gen")
+    app.set_setting("prompt_mode", "generate"); app.set_setting("prompt_provider_id", str(pid))
+    app.HTTP_TRANSPORT = httpx.MockTransport(lambda q: httpx.Response(500))
+    prompt, source = asyncio.run(app.pick_prompt())
+    assert source == "fallback" and prompt in app.BUILTIN_PROMPTS
+
+def test_zero_providers(tmp_path):
+    app.init(tmp_path)
+    rid = app.begin_run("manual"); asyncio.run(app.execute_run(rid))
+    with app.db() as c:
+        run = c.execute("select * from runs").fetchone()
+    assert run["state"] == "done" and run["total"] == 0
+
+def test_prune(tmp_path):
+    app.init(tmp_path)
+    with app.db() as c:
+        c.execute("insert into runs(trigger,state,started_at,total,ok_count) values('manual','done','2000-01-01T00:00:00+00:00',0,0)")
+    app.prune(90)
+    with app.db() as c:
+        assert c.execute("select count(*) from runs").fetchone()[0] == 0
