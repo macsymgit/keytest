@@ -219,9 +219,11 @@
       <label for="e-enabled">Enabled</label><input type="checkbox" id="e-enabled" checked>
     </div>
     <p class="err-text" id="err-edit"></p>
+    <div id="try-result" class="muted"></div>
     <div class="row" style="justify-content:space-between;margin-top:12px">
       <button type="button" class="btn" id="delete-btn">Delete</button>
-      <div class="row"><button type="button" class="btn" id="cancel-btn">Cancel</button>
+      <div class="row"><button type="button" class="btn" id="try-btn" title="Test these values without saving">Test</button>
+        <button type="button" class="btn" id="cancel-btn">Cancel</button>
         <button type="submit" class="btn primary" id="save-btn">Save</button></div>
     </div>
   </form>
@@ -353,6 +355,7 @@ function openEdit(p) {
   $("#e-effort").value = p?.reasoning_effort ?? "";
   $("#e-key").placeholder = p ? "blank = keep current key" : "API key (blank for Ollama)";
   $("#e-models").innerHTML = ""; $("#err-models").textContent = ""; $("#err-edit").textContent = "";
+  $("#try-result").textContent = "";
   $("#delete-btn").hidden = !p;
   $("#edit-dlg").showModal();
 }
@@ -365,6 +368,19 @@ $("#fetch-models").addEventListener("click", async () => {
     $("#e-models").innerHTML = ids.map((m) => `<option value="${esc(m)}">`).join("");
     $("#err-models").textContent = `${ids.length} models found; type to filter.`;
   } catch (e) { $("#err-models").textContent = "Could not fetch models: " + e.message + " (type the model name)"; }
+});
+$("#try-btn").addEventListener("click", async (ev) => {
+  const b = ev.currentTarget; b.disabled = true; b.textContent = "Testing…";
+  $("#try-result").textContent = "";
+  try {
+    const r = await api("/api/providers/try", {method: "POST", json: {kind: $("#e-kind").value, base_url: $("#e-base").value,
+      api_key: $("#e-key").value, provider_id: editing?.id ?? null, model: $("#e-model").value,
+      max_tokens: $("#e-max").value ? Number($("#e-max").value) : null, reasoning_effort: $("#e-effort").value || null}});
+    $("#try-result").innerHTML = `${fmtStatus(r.status)} · HTTP ${esc(r.http_status ?? "—")} · ${esc(r.latency_ms)} ms
+      <div><b>Prompt:</b> ${esc(r.prompt)}</div>
+      ${r.status === "ok" ? `<pre class="reply">${esc(r.text) || "(empty)"}</pre>` : `<pre class="reply err-text">${esc(r.error)}</pre>`}`;
+  } catch (e) { $("#try-result").innerHTML = `<span class="err-text">${esc(e.message)}</span>`; }
+  b.disabled = false; b.textContent = "Test";
 });
 $("#edit-form").addEventListener("submit", async (ev) => {
   ev.preventDefault();

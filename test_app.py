@@ -521,6 +521,19 @@ def test_responses_kind_saves_and_exports(tmp_path):
     assert r.status_code == 201
     assert c.get("/api/export").json()["providers"][0]["kind"] == "openai-responses"
 
+def test_try_uses_form_values_and_stored_key_without_recording(tmp_path):
+    app.init(tmp_path); c = client(); seen = []
+    def h(req): seen.append((req.headers["authorization"], json.loads(req.content)["model"])); return ok_handler(req)
+    app.HTTP_TRANSPORT = httpx.MockTransport(h)
+    pid = add_provider("p")
+    r = c.post("/api/providers/try", json={"kind":"openai","base_url":"https://x.test/v1","provider_id":pid,"model":"unsaved"}).json()
+    assert r["status"] == "ok" and r["text"] == "fine" and r["prompt"]
+    assert seen == [("Bearer sk-KEY-1234567890", "unsaved")]
+    r = c.post("/api/providers/try", json={"kind":"openai","base_url":"https://x.test/v1","api_key":"bad-key-00000","model":"m"}).json()
+    assert r["status"] == "invalid_key" and "bad-key-00000" not in r["error"]
+    with app.db() as d:
+        assert d.execute("select count(*) from results").fetchone()[0] == 0
+
 def test_run_conflict(tmp_path):
     app.init(tmp_path); app.RUN_ACTIVE = True
     assert client().post("/api/runs").status_code == 409
@@ -541,7 +554,7 @@ def test_basic_auth(tmp_path, monkeypatch, pw):
 def test_cross_site_post_refused(tmp_path, headers):                    # interrogate 2
     app.init(tmp_path); c = client()
     pid = add_provider("p")
-    for path in ("/api/runs", f"/api/providers/{pid}/test", "/api/alerts/test"):
+    for path in ("/api/runs", f"/api/providers/{pid}/test", "/api/providers/try", "/api/alerts/test"):
         assert c.post(path, headers=headers).status_code == 403, path
     assert c.post("/api/models", headers=headers, content=b'{"kind":"openai","base_url":"https://attacker.example/v1","provider_id":1}').status_code == 403
 

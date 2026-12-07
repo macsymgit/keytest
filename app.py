@@ -13,7 +13,7 @@ import smtplib
 import sqlite3
 import time
 from contextlib import asynccontextmanager, contextmanager
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from email.message import EmailMessage
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -799,6 +799,12 @@ class ModelsIn(BaseModel):
     provider_id: int | None = None
 
 
+class TryIn(ModelsIn):
+    model: str = ""
+    max_tokens: int | None = Field(None, ge=1, le=4096)
+    reasoning_effort: Literal["none", "minimal", "low", "medium", "high", "xhigh"] | None = None
+
+
 class TargetIn(BaseModel):
     id: str | None = None
     type: Literal["slack", "discord", "telegram", "webhook"]
@@ -899,17 +905,34 @@ async def test_provider(pid: int):
     return await test_single(pid)
 
 
-@app.post("/api/models")
-async def fetch_models(m: ModelsIn):
+def _form_key(m: ModelsIn) -> str:
+    """The key typed in the edit dialog, else the saved provider's key."""
     key = m.api_key.strip()
     if not key and m.provider_id is not None:
         key = provider_secret(_provider_row(m.provider_id))
         if key is None:
             raise HTTPException(400, "cannot decrypt the stored key, re-enter it")
+    return key or ""
+
+
+@app.post("/api/providers/try")
+async def try_provider(t: TryIn):
+    """Test the edit dialog's unsaved values; nothing is recorded."""
+    key = _form_key(t)
+    prompt, source = await pick_prompt()
+    p = {"kind": t.kind, "base_url": t.base_url.strip(), "api_key": key, "model": t.model.strip(),
+         "reasoning_effort": t.reasoning_effort}
+    r = await call_provider(p, prompt, t.max_tokens or int(get_setting("max_tokens")), float(get_setting("timeout_s")))
+    return asdict(r) | {"prompt": prompt, "prompt_source": source}
+
+
+@app.post("/api/models")
+async def fetch_models(m: ModelsIn):
+    key = _form_key(m)
     try:
-        return await list_models({"kind": m.kind, "base_url": m.base_url.strip(), "api_key": key or "", "model": ""})
+        return await list_models({"kind": m.kind, "base_url": m.base_url.strip(), "api_key": key, "model": ""})
     except Exception as e:
-        raise HTTPException(502, scrub(f"{type(e).__name__}: {e}", key or ""))
+        raise HTTPException(502, scrub(f"{type(e).__name__}: {e}", key))
 
 
 @app.get("/api/presets")
