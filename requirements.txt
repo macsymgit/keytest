@@ -1,0 +1,6 @@
+fastapi>=0.165
+uvicorn>=0.30
+httpx>=0.27
+croniter>=2
+tzdata
+cryptography>=42
