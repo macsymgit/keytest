@@ -64,7 +64,8 @@ SCHEMA = """
 create table if not exists providers(
   id integer primary key, name text unique not null, kind text not null, base_url text not null,
   api_key_enc text not null default '', model text not null default '', enabled integer not null default 1,
-  last_alerted_status text, created_at text not null, updated_at text not null);
+  last_alerted_status text, created_at text not null, updated_at text not null,
+  max_tokens integer);
 create table if not exists runs(
   id integer primary key, trigger text not null, state text not null, prompt text, prompt_source text,
   started_at text not null, finished_at text, total integer not null default 0, ok_count integer not null default 0);
@@ -175,6 +176,8 @@ def init(data_dir: Path) -> None:
     with db() as c:
         c.execute("pragma journal_mode=wal")
         c.executescript(SCHEMA)
+        if "max_tokens" not in {r[1] for r in c.execute("pragma table_info(providers)")}:  # DBs from before per-provider max_tokens
+            c.execute("alter table providers add column max_tokens integer")
         cron, CRON_ERROR = env("KEYTEST_CRON", DEFAULT_SETTINGS["cron"]), None
         try:
             validate_cron(cron)
@@ -410,7 +413,7 @@ async def pick_prompt() -> tuple[str, str]:
     key = provider_secret(row) if row else None
     if key is not None:
         r = await call_provider(_provider_dict(row, key), GENERATE_INSTRUCTION,
-                                int(get_setting("max_tokens")), float(get_setting("timeout_s")))
+                                row["max_tokens"] or int(get_setting("max_tokens")), float(get_setting("timeout_s")))
         if r.ok and r.text.strip():
             return r.text.strip()[:300], "generated"
     return random.choice(BUILTIN_PROMPTS), "fallback"
@@ -420,7 +423,7 @@ async def _check_one(row, prompt: str, max_tokens: int, timeout_s: float) -> Cal
     key = provider_secret(row)
     if key is None:
         return CallResult("error", None, "", None, None, 0, "cannot decrypt key, re-enter it")
-    return await call_provider(_provider_dict(row, key), prompt, max_tokens, timeout_s)
+    return await call_provider(_provider_dict(row, key), prompt, row["max_tokens"] or max_tokens, timeout_s)
 
 
 def _save_result(run_id: int, row, r: CallResult) -> int:
@@ -777,6 +780,7 @@ class ProviderIn(BaseModel):
     api_key: str = ""
     model: str = ""
     enabled: bool = True
+    max_tokens: int | None = Field(None, ge=1, le=4096)  # None: use the max_tokens setting
 
 
 class ModelsIn(BaseModel):
@@ -814,7 +818,8 @@ class SettingsIn(BaseModel):
 
 def _clean(p: ProviderIn) -> dict:
     return {"name": p.name.strip(), "kind": p.kind, "base_url": p.base_url.strip().rstrip("/"),
-            "api_key": p.api_key.strip(), "model": p.model.strip(), "enabled": int(p.enabled)}
+            "api_key": p.api_key.strip(), "model": p.model.strip(), "enabled": int(p.enabled),
+            "max_tokens": p.max_tokens}
 
 
 def _provider_row(pid: int):
@@ -834,7 +839,7 @@ def list_providers():
     for r in rows:
         key = provider_secret(r)
         out.append({"id": r["id"], "name": r["name"], "kind": r["kind"], "base_url": r["base_url"],
-                    "model": r["model"], "enabled": bool(r["enabled"]), "key_ok": key is not None,
+                    "model": r["model"], "enabled": bool(r["enabled"]), "max_tokens": r["max_tokens"], "key_ok": key is not None,
                     "key_mask": mask(key) if key is not None else "cannot decrypt key, re-enter it",
                     **stats.get(r["id"], {})})
     return out
@@ -845,9 +850,9 @@ def create_provider(p: ProviderIn):
     d, ts = _clean(p), now_iso()
     try:
         with db() as c:
-            pid = c.execute("insert into providers(name,kind,base_url,api_key_enc,model,enabled,created_at,updated_at)"
-                            " values(?,?,?,?,?,?,?,?)", (d["name"], d["kind"], d["base_url"], enc(d["api_key"]),
-                                                          d["model"], d["enabled"], ts, ts)).lastrowid
+            pid = c.execute("insert into providers(name,kind,base_url,api_key_enc,model,enabled,max_tokens,created_at,updated_at)"
+                            " values(?,?,?,?,?,?,?,?,?)", (d["name"], d["kind"], d["base_url"], enc(d["api_key"]),
+                                                          d["model"], d["enabled"], d["max_tokens"], ts, ts)).lastrowid
     except sqlite3.IntegrityError:
         raise HTTPException(409, "a provider with this name exists")
     return {"id": pid}
@@ -859,8 +864,9 @@ def update_provider(pid: int, p: ProviderIn):
     d = _clean(p)
     try:
         with db() as c:
-            c.execute("update providers set name=?, kind=?, base_url=?, model=?, enabled=?, updated_at=? where id=?",
-                      (d["name"], d["kind"], d["base_url"], d["model"], d["enabled"], now_iso(), pid))
+            c.execute("update providers set name=?, kind=?, base_url=?, model=?, enabled=?, max_tokens=?, updated_at=?"
+                      " where id=?", (d["name"], d["kind"], d["base_url"], d["model"], d["enabled"], d["max_tokens"],
+                                      now_iso(), pid))
             if d["api_key"]:
                 c.execute("update providers set api_key_enc=? where id=?", (enc(d["api_key"]), pid))
     except sqlite3.IntegrityError:
@@ -1006,7 +1012,8 @@ def export():
     with db() as c:
         rows = c.execute("select * from providers order by id").fetchall()
     return {"providers": [{"name": r["name"], "kind": r["kind"], "base_url": r["base_url"],
-                           "api_key": provider_secret(r) or "", "model": r["model"], "enabled": bool(r["enabled"])}
+                           "api_key": provider_secret(r) or "", "model": r["model"], "enabled": bool(r["enabled"]),
+                           "max_tokens": r["max_tokens"]}
                           for r in rows]}
 
 
@@ -1022,14 +1029,14 @@ def import_providers(body: ImportIn):
             d = _clean(p)
             row = c.execute("select id from providers where name=?", (d["name"],)).fetchone()
             if row:
-                c.execute("update providers set kind=?, base_url=?, model=?, enabled=?, updated_at=? where id=?",
-                          (d["kind"], d["base_url"], d["model"], d["enabled"], ts, row["id"]))
+                c.execute("update providers set kind=?, base_url=?, model=?, enabled=?, max_tokens=?, updated_at=?"
+                          " where id=?", (d["kind"], d["base_url"], d["model"], d["enabled"], d["max_tokens"], ts, row["id"]))
                 if d["api_key"]:
                     c.execute("update providers set api_key_enc=? where id=?", (enc(d["api_key"]), row["id"]))
             else:
-                c.execute("insert into providers(name,kind,base_url,api_key_enc,model,enabled,created_at,updated_at)"
-                          " values(?,?,?,?,?,?,?,?)", (d["name"], d["kind"], d["base_url"], enc(d["api_key"]),
-                                                        d["model"], d["enabled"], ts, ts))
+                c.execute("insert into providers(name,kind,base_url,api_key_enc,model,enabled,max_tokens,created_at,updated_at)"
+                          " values(?,?,?,?,?,?,?,?,?)", (d["name"], d["kind"], d["base_url"], enc(d["api_key"]),
+                                                        d["model"], d["enabled"], d["max_tokens"], ts, ts))
     return {"imported": len(body.providers)}
 
 

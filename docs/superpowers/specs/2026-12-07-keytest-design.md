@@ -63,7 +63,7 @@ All timestamps are stored as UTC ISO-8601 strings. The GUI and reports convert t
 - **providers**: `id, name UNIQUE, kind ('openai'|'anthropic'), base_url, api_key_enc, model, enabled, last_alerted_status, created_at, updated_at`. `api_key_enc` is the Fernet-encrypted key (see Encryption at rest). An empty key (Ollama) is stored as an empty string, not encrypted.
 - **runs**: `id, trigger ('manual'|'schedule'|'single'|'cli'), state ('running'|'done'|'aborted'|'skipped'), prompt, prompt_source, started_at, finished_at, total, ok_count`
 - **results**: `id, run_id, provider_id, provider_name, model, status, http_status, latency_ms, input_tokens, output_tokens, response_text (≤500 chars), error_text (≤500 chars), created_at`
-- **settings**: a key/value table: `cron`, `schedule_enabled`, `prompt_mode` ('builtin'|'generate'), `prompt_provider_id`, `max_tokens` (default 64), `timeout_s` (default 60), `concurrency` (default 10), `retention_days` (default 90), `alert_policy` ('changes'|'every_failure'), the alert targets (JSON list), and `smtp_*`.
+- **settings**: a key/value table: `cron`, `schedule_enabled`, `prompt_mode` ('builtin'|'generate'), `prompt_provider_id`, `max_tokens` (default 64; the default for providers that set none), `timeout_s` (default 60), `concurrency` (default 10), `retention_days` (default 90), `alert_policy` ('changes'|'every_failure'), the alert targets (JSON list), and `smtp_*`.
 
 On first start, `cron` is seeded from the env var `KEYTEST_CRON` (default `0 * * * *`, i.e. hourly).
 
@@ -176,7 +176,8 @@ Providers  [+ Add] [Test all] [Import] [Export]          Next run: 14:00
 Edit dialog: preset ▾ | name | kind ▾ | base URL | key (blank = keep) | model ▾ [Fetch models] | enabled
 ```
 - **Runs & Reports**: a list of runs (time, trigger, ok/total). Opening a run shows the report: failures first, grouped by status with a "what to do" hint, then OK providers with latency and tokens, and the prompt plus each reply. There is a "Download .md" button.
-- **Settings**: cron + enabled, prompt mode and generator provider, max_tokens, timeout, concurrency, retention, alert targets with "Send test alert", SMTP.
+- **Provider max tokens**: each provider may set its own `max_tokens` (1–4096, blank = the setting). Reasoning models need more, because hidden reasoning counts toward the limit. Older databases gain the column on startup; exports carry it, and older exports without it import as blank.
+- **Settings**: cron + enabled, prompt mode and generator provider, default max_tokens, timeout, concurrency, retention, alert targets with "Send test alert", SMTP.
 
 ## Security
 - The API never returns full keys, only a mask like `sk-…a1b2`. On edit, an empty key field means "keep the current key".

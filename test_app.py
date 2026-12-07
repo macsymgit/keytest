@@ -236,6 +236,46 @@ def test_run_saves_results_and_finishes(tmp_path):
     assert st == {"good": "ok", "broken": "invalid_key"} and run["prompt_source"] == "builtin"
     assert app.RUN_ACTIVE is False
 
+def _budget_handler(seen):
+    def h(req):
+        seen[req.headers["authorization"]] = json.loads(req.content)["max_tokens"]
+        return httpx.Response(200, json={"choices":[{"message":{"content":"x"}}]})
+    return h
+
+def test_provider_max_tokens_overrides_default(tmp_path):
+    app.init(tmp_path); seen = {}; app.HTTP_TRANSPORT = httpx.MockTransport(_budget_handler(seen))
+    c = client()
+    own = c.post("/api/providers", json={"name":"own","kind":"openai","base_url":"https://x.test/v1","api_key":"k-own","model":"m","max_tokens":1024}).json()["id"]
+    c.post("/api/providers", json={"name":"dflt","kind":"openai","base_url":"https://x.test/v1","api_key":"k-dflt","model":"m"})
+    asyncio.run(app.execute_run(app.begin_run("manual")))
+    assert seen == {"Bearer k-own": 1024, "Bearer k-dflt": 64}
+    seen.clear(); assert c.post(f"/api/providers/{own}/test").json()["status"] == "ok"
+    assert seen == {"Bearer k-own": 1024}
+    by_name = {p["name"]: p["max_tokens"] for p in c.get("/api/providers").json()}
+    assert by_name == {"own": 1024, "dflt": None}
+    c.put(f"/api/providers/{own}", json={"name":"own","kind":"openai","base_url":"https://x.test/v1","model":"m","max_tokens":None})
+    assert {p["name"]: p["max_tokens"] for p in c.get("/api/providers").json()}["own"] is None
+    assert c.post("/api/providers", json={"name":"z","kind":"openai","base_url":"https://x.test/v1","max_tokens":0}).status_code == 422
+
+def test_provider_max_tokens_survives_export_import(tmp_path):
+    app.init(tmp_path); c = client()
+    c.post("/api/providers", json={"name":"own","kind":"openai","base_url":"https://x.test/v1","api_key":"k","model":"m","max_tokens":700})
+    exp = c.get("/api/export").json()
+    assert exp["providers"][0]["max_tokens"] == 700
+    app.init(tmp_path / "other"); c.post("/api/import", json=exp)
+    assert c.get("/api/providers").json()[0]["max_tokens"] == 700
+
+def test_old_database_gains_max_tokens_column(tmp_path):
+    con = sqlite3.connect(tmp_path / "keytest.db")   # providers table as created before per-provider max_tokens
+    con.execute("create table providers(id integer primary key, name text unique not null, kind text not null,"
+                " base_url text not null, api_key_enc text not null default '', model text not null default '',"
+                " enabled integer not null default 1, last_alerted_status text, created_at text not null,"
+                " updated_at text not null)")
+    con.execute("insert into providers(name,kind,base_url,created_at,updated_at) values('old','openai','https://x.test/v1','t','t')")
+    con.commit(); con.close()
+    app.init(tmp_path); app.init(tmp_path)        # twice: the upgrade must be idempotent
+    assert client().get("/api/providers").json()[0]["max_tokens"] is None
+
 def test_second_begin_refused(tmp_path):
     app.init(tmp_path)
     assert app.begin_run("manual") is not None and app.begin_run("manual") is None
@@ -502,7 +542,7 @@ def test_import_export_roundtrip(tmp_path):
     app.init(tmp_path); c = client()
     data = {"providers": [{"name":"g","kind":"openai","base_url":"https://x.test/v1","api_key":"k-123456789012","model":"m","enabled":True}]}
     assert c.post("/api/import", json=data).json() == {"imported": 1}
-    assert c.get("/api/export").json() == data
+    assert c.get("/api/export").json() == {"providers": [dict(data["providers"][0], max_tokens=None)]}  # older exports lack max_tokens
 
 
 def test_unconfigured_targets_survive_master_key_change(tmp_path, monkeypatch):   # found in Task 9 browser check
