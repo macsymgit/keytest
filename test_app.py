@@ -394,3 +394,80 @@ def test_validate_cron(cron, ok):
     if ok: app.validate_cron(cron)
     else:
         with pytest.raises(ValueError): app.validate_cron(cron)
+
+
+# --- Task 8: HTTP API and security ---
+
+from fastapi.testclient import TestClient
+
+def client(): return TestClient(app.app, base_url="http://localhost")   # no `with` → lifespan not run
+
+def test_key_never_returned_and_blank_keeps(tmp_path):
+    app.init(tmp_path); c = client()
+    pid = c.post("/api/providers", json={"name":"o","kind":"openai","base_url":"https://x.test/v1/",
+                                         "api_key":"  sk-KEY-1234567890\n","model":"m"}).json()["id"]
+    body = c.get("/api/providers").text
+    assert "sk-KEY-1234567890" not in body and "sk-…7890" in body
+    c.put(f"/api/providers/{pid}", json={"name":"o","kind":"openai","base_url":"https://x.test/v1","api_key":"","model":"m2"})
+    exp = c.get("/api/export").json()["providers"][0]
+    assert exp["api_key"] == "sk-KEY-1234567890"        # Review Focus 5: stripped, and kept
+    assert exp["base_url"] == "https://x.test/v1"
+
+def test_run_conflict(tmp_path):
+    app.init(tmp_path); app.RUN_ACTIVE = True
+    assert client().post("/api/runs").status_code == 409
+
+def test_foreign_host_blocked_without_password(tmp_path):
+    app.init(tmp_path)
+    assert TestClient(app.app, base_url="http://evil.test").get("/api/providers").status_code == 400
+
+@pytest.mark.parametrize("pw", ["pw", "pässwort密码"])                 # interrogate 5: non-ASCII
+def test_basic_auth(tmp_path, monkeypatch, pw):
+    app.init(tmp_path); monkeypatch.setattr(app, "PASSWORD", pw)
+    c = TestClient(app.app, base_url="http://evil.test")      # host rule off when a password is set
+    assert c.get("/api/providers").status_code == 401
+    assert c.get("/api/providers", auth=("any", "wrong")).status_code == 401
+    assert c.get("/api/providers", auth=("any", pw)).status_code == 200
+
+@pytest.mark.parametrize("headers", [{"Origin": "https://evil.example"}, {"Sec-Fetch-Site": "cross-site"}])
+def test_cross_site_post_refused(tmp_path, headers):                    # interrogate 2
+    app.init(tmp_path); c = client()
+    pid = add_provider("p")
+    for path in ("/api/runs", f"/api/providers/{pid}/test", "/api/alerts/test"):
+        assert c.post(path, headers=headers).status_code == 403, path
+    assert c.post("/api/models", headers=headers, content=b'{"kind":"openai","base_url":"https://attacker.example/v1","provider_id":1}').status_code == 403
+
+def test_same_origin_post_allowed(tmp_path):
+    app.init(tmp_path); c = client()
+    r = c.post("/api/providers", headers={"Origin": "http://localhost", "Sec-Fetch-Site": "same-origin"},
+               json={"name": "o", "kind": "openai", "base_url": "https://x.test/v1"})
+    assert r.status_code == 201
+
+def test_settings_masked_and_validated(tmp_path):                       # interrogate 9: check the save happened
+    app.init(tmp_path); c = client()
+    r = c.put("/api/settings", json={"smtp_password": "hunter2", "max_tokens": 32,
+              "alert_targets": [{"type": "slack", "url": "https://hooks.slack.com/services/T000/B000/XXXXSECRET"}]})
+    assert r.status_code == 200
+    assert app.get_setting("smtp_password") == "hunter2" and app.get_setting("max_tokens") == "32"
+    assert json.loads(app.get_setting("alert_targets"))[0]["url"].endswith("XXXXSECRET")
+    s = c.get("/api/settings")
+    assert s.json()["max_tokens"] == "32" and "hunter2" not in s.text and "XXXXSECRET" not in s.text
+    for bad in ({"cron": "not a cron"}, {"cron": "* * * * * *"}, {"cron": "0 0 30 2 *"}, {"concurrency": 0}):
+        assert c.put("/api/settings", json=bad).status_code == 422, bad
+
+def test_settings_after_master_key_change(tmp_path, monkeypatch):      # interrogate 6
+    monkeypatch.setenv("KEYTEST_SECRET_KEY", Fernet.generate_key().decode()); app.init(tmp_path)
+    app.set_setting("smtp_password", "hunter2")
+    app.set_setting("alert_targets", json.dumps([{"id": "t1", "type": "slack", "url": "https://hooks.test/x"}]))
+    monkeypatch.setenv("KEYTEST_SECRET_KEY", Fernet.generate_key().decode()); app.init(tmp_path)
+    c = client()
+    g = c.get("/api/settings")
+    assert g.status_code == 200 and g.json()["smtp_password_error"] and g.json()["targets_error"]
+    r = c.put("/api/settings", json={"alert_targets": [{"type": "slack", "url": "https://hooks.test/new"}]})
+    assert r.status_code == 200 and json.loads(app.get_setting("alert_targets"))[0]["url"] == "https://hooks.test/new"
+
+def test_import_export_roundtrip(tmp_path):
+    app.init(tmp_path); c = client()
+    data = {"providers": [{"name":"g","kind":"openai","base_url":"https://x.test/v1","api_key":"k-123456789012","model":"m","enabled":True}]}
+    assert c.post("/api/import", json=data).json() == {"imported": 1}
+    assert c.get("/api/export").json() == data

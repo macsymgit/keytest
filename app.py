@@ -1,23 +1,33 @@
 """keytest: check which LLM API keys still work. Spec: docs/superpowers/specs/2026-12-07-keytest-design.md"""
 import asyncio
+import base64
+import binascii
 import json
 import logging
 import os
 import random
 import re
+import secrets
+import sys
 import smtplib
 import sqlite3
 import time
-from contextlib import contextmanager
+from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass
 from email.message import EmailMessage
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from typing import Literal
+from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import httpx
 from croniter import croniter
 from cryptography.fernet import Fernet, InvalidToken, MultiFernet
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.responses import JSONResponse, PlainTextResponse, Response
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field
 
 log = logging.getLogger("keytest")
 
@@ -691,3 +701,312 @@ async def scheduler_loop() -> None:
             log.exception("scheduler pass failed")
         target = SCHED["target"]
         await asyncio.sleep(max(1, min(30, target.timestamp() - time.time())) if target else 30)
+
+
+# --- HTTP API (spec: "GUI", "Security") ---
+
+PASSWORD = env("KEYTEST_PASSWORD")
+LOCAL_HOSTS = {"localhost", "127.0.0.1"}
+BG_TASKS: set = set()
+
+
+@asynccontextmanager
+async def lifespan(_app):
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    init(DATA_DIR)
+    task = asyncio.create_task(scheduler_loop())
+    yield
+    task.cancel()
+
+
+app = FastAPI(title="keytest", lifespan=lifespan)
+
+
+def _basic_password(header: str) -> str | None:
+    if not header.startswith("Basic "):
+        return None
+    try:
+        return base64.b64decode(header[6:], validate=True).decode("utf-8").partition(":")[2]
+    except (binascii.Error, UnicodeDecodeError, ValueError):
+        return None
+
+
+@app.middleware("http")
+async def guard(request: Request, call_next):
+    if request.method not in ("GET", "HEAD"):
+        site, origin = request.headers.get("sec-fetch-site"), request.headers.get("origin")
+        if site is not None:
+            if site not in ("same-origin", "none"):
+                return JSONResponse({"detail": "cross-site request refused"}, status_code=403)
+        elif origin is not None and urlsplit(origin).netloc != request.headers.get("host", ""):
+            return JSONResponse({"detail": "cross-site request refused"}, status_code=403)
+    if PASSWORD:
+        given = _basic_password(request.headers.get("authorization", ""))
+        if given is None or not secrets.compare_digest(given.encode(), PASSWORD.encode()):
+            return Response(status_code=401, headers={"WWW-Authenticate": 'Basic realm="keytest"'})
+    elif request.url.hostname not in LOCAL_HOSTS:
+        return JSONResponse({"detail": "only localhost is allowed without KEYTEST_PASSWORD"}, status_code=400)
+    return await call_next(request)
+
+
+class ProviderIn(BaseModel):
+    name: str = Field(min_length=1, max_length=100)
+    kind: Literal["openai", "anthropic"]
+    base_url: str
+    api_key: str = ""
+    model: str = ""
+    enabled: bool = True
+
+
+class ModelsIn(BaseModel):
+    kind: Literal["openai", "anthropic"]
+    base_url: str
+    api_key: str = ""
+    provider_id: int | None = None
+
+
+class TargetIn(BaseModel):
+    id: str | None = None
+    type: Literal["slack", "discord", "telegram", "webhook"]
+    url: str = ""
+    chat_id: str = ""
+
+
+class SettingsIn(BaseModel):
+    cron: str | None = None
+    schedule_enabled: bool | None = None
+    prompt_mode: Literal["builtin", "generate"] | None = None
+    prompt_provider_id: int | None = None
+    max_tokens: int | None = Field(None, ge=1, le=4096)
+    timeout_s: int | None = Field(None, ge=1, le=600)
+    concurrency: int | None = Field(None, ge=1, le=50)
+    retention_days: int | None = Field(None, ge=1, le=3650)
+    alert_policy: Literal["changes", "every_failure"] | None = None
+    alert_targets: list[TargetIn] | None = None
+    smtp_host: str | None = None
+    smtp_port: int | None = Field(None, ge=1, le=65535)
+    smtp_user: str | None = None
+    smtp_password: str | None = None
+    smtp_from: str | None = None
+    smtp_to: str | None = None
+
+
+def _clean(p: ProviderIn) -> dict:
+    return {"name": p.name.strip(), "kind": p.kind, "base_url": p.base_url.strip().rstrip("/"),
+            "api_key": p.api_key.strip(), "model": p.model.strip(), "enabled": int(p.enabled)}
+
+
+def _provider_row(pid: int):
+    with db() as c:
+        row = c.execute("select * from providers where id=?", (pid,)).fetchone()
+    if row is None:
+        raise HTTPException(404, "provider not found")
+    return row
+
+
+@app.get("/api/providers")
+def list_providers():
+    stats = provider_stats()
+    out = []
+    with db() as c:
+        rows = c.execute("select * from providers order by name collate nocase").fetchall()
+    for r in rows:
+        key = provider_secret(r)
+        out.append({"id": r["id"], "name": r["name"], "kind": r["kind"], "base_url": r["base_url"],
+                    "model": r["model"], "enabled": bool(r["enabled"]), "key_ok": key is not None,
+                    "key_mask": mask(key) if key is not None else "cannot decrypt key, re-enter it",
+                    **stats.get(r["id"], {})})
+    return out
+
+
+@app.post("/api/providers", status_code=201)
+def create_provider(p: ProviderIn):
+    d, ts = _clean(p), now_iso()
+    try:
+        with db() as c:
+            pid = c.execute("insert into providers(name,kind,base_url,api_key_enc,model,enabled,created_at,updated_at)"
+                            " values(?,?,?,?,?,?,?,?)", (d["name"], d["kind"], d["base_url"], enc(d["api_key"]),
+                                                          d["model"], d["enabled"], ts, ts)).lastrowid
+    except sqlite3.IntegrityError:
+        raise HTTPException(409, "a provider with this name exists")
+    return {"id": pid}
+
+
+@app.put("/api/providers/{pid}")
+def update_provider(pid: int, p: ProviderIn):
+    _provider_row(pid)
+    d = _clean(p)
+    try:
+        with db() as c:
+            c.execute("update providers set name=?, kind=?, base_url=?, model=?, enabled=?, updated_at=? where id=?",
+                      (d["name"], d["kind"], d["base_url"], d["model"], d["enabled"], now_iso(), pid))
+            if d["api_key"]:
+                c.execute("update providers set api_key_enc=? where id=?", (enc(d["api_key"]), pid))
+    except sqlite3.IntegrityError:
+        raise HTTPException(409, "a provider with this name exists")
+    return {"id": pid}
+
+
+@app.delete("/api/providers/{pid}", status_code=204)
+def delete_provider(pid: int):
+    with db() as c:
+        c.execute("delete from providers where id=?", (pid,))
+    return Response(status_code=204)
+
+
+@app.post("/api/providers/{pid}/test")
+async def test_provider(pid: int):
+    _provider_row(pid)
+    return await test_single(pid)
+
+
+@app.post("/api/models")
+async def fetch_models(m: ModelsIn):
+    key = m.api_key.strip()
+    if not key and m.provider_id is not None:
+        key = provider_secret(_provider_row(m.provider_id))
+        if key is None:
+            raise HTTPException(400, "cannot decrypt the stored key, re-enter it")
+    try:
+        return await list_models({"kind": m.kind, "base_url": m.base_url.strip(), "api_key": key or "", "model": ""})
+    except Exception as e:
+        raise HTTPException(502, scrub(f"{type(e).__name__}: {e}", key or ""))
+
+
+@app.get("/api/presets")
+def presets():
+    return PRESETS
+
+
+@app.post("/api/runs", status_code=202)
+async def start_run():
+    rid = begin_run("manual")
+    if rid is None:
+        raise HTTPException(409, "run in progress")
+    task = asyncio.create_task(execute_run(rid))
+    BG_TASKS.add(task)
+    task.add_done_callback(BG_TASKS.discard)
+    return {"id": rid}
+
+
+@app.get("/api/runs")
+def list_runs():
+    with db() as c:
+        return [dict(r) for r in c.execute("select * from runs order by id desc limit 200")]
+
+
+@app.get("/api/runs/{rid}")
+def get_run(rid: int):
+    try:
+        return build_report(rid)
+    except KeyError:
+        raise HTTPException(404, "run not found")
+
+
+@app.get("/api/runs/{rid}/report.md")
+def get_run_markdown(rid: int):
+    try:
+        md = report_markdown(rid)
+    except KeyError:
+        raise HTTPException(404, "run not found")
+    return PlainTextResponse(md, media_type="text/markdown; charset=utf-8",
+                             headers={"Content-Disposition": f"attachment; filename=keytest-run-{rid}.md"})
+
+
+@app.get("/api/settings")
+def get_settings():
+    out = {k: get_setting(k) for k in DEFAULT_SETTINGS if k not in SECRET_SETTINGS and k != "last_alert_result"}
+    pw = read_secret("smtp_password")
+    out["smtp_password"] = mask(pw) if pw else ""
+    if pw is None:
+        out["smtp_password_error"] = "cannot decrypt, re-enter it"
+    raw = read_secret("alert_targets")
+    if raw is None:
+        out["alert_targets"], out["targets_error"] = [], "cannot decrypt alert targets, re-enter them"
+    else:
+        out["alert_targets"] = [dict(t, url=mask(t.get("url", ""))) for t in json.loads(raw or "[]")]
+    return out
+
+
+@app.put("/api/settings")
+def put_settings(s: SettingsIn):
+    data = s.model_dump(exclude_none=True)
+    if "cron" in data:
+        data["cron"] = " ".join(data["cron"].split())
+        try:
+            validate_cron(data["cron"])
+        except ValueError as e:
+            raise HTTPException(422, str(e))
+    if "alert_targets" in data:
+        old = {t.get("id"): t for t in json.loads(read_secret("alert_targets") or "[]")}
+        targets = []
+        for t in data["alert_targets"]:
+            t["url"] = t["url"].strip()
+            if not t["url"]:
+                if t.get("id") not in old:
+                    raise HTTPException(422, "alert target url is required")
+                t["url"] = old[t["id"]]["url"]
+            t["id"] = t.get("id") or secrets.token_hex(4)
+            targets.append(t)
+        data["alert_targets"] = json.dumps(targets)
+    if data.get("smtp_password", None) == "":
+        del data["smtp_password"]
+    for key, value in data.items():
+        if isinstance(value, bool):
+            value = "1" if value else "0"
+        set_setting(key, str(value))
+    return get_settings()
+
+
+@app.post("/api/alerts/test")
+async def alerts_test():
+    return await send_test_alert()
+
+
+@app.get("/api/status")
+def status():
+    with db() as c:
+        last = c.execute("select started_at, state from runs where trigger='schedule' order by id desc limit 1").fetchone()
+    try:
+        last_alert = json.loads(get_setting("last_alert_result"))
+    except ValueError:
+        last_alert = None
+    target = SCHED["target"]
+    return {"running": RUN_ACTIVE, "next_run": target.isoformat() if target else None,
+            "last_scheduled": dict(last) if last else None, "key_from_file": KEY_FROM_FILE,
+            "tz_error": TZ_ERROR, "last_alert_result": last_alert}
+
+
+@app.get("/api/export")
+def export():
+    with db() as c:
+        rows = c.execute("select * from providers order by id").fetchall()
+    return {"providers": [{"name": r["name"], "kind": r["kind"], "base_url": r["base_url"],
+                           "api_key": provider_secret(r) or "", "model": r["model"], "enabled": bool(r["enabled"])}
+                          for r in rows]}
+
+
+class ImportIn(BaseModel):
+    providers: list[ProviderIn]
+
+
+@app.post("/api/import")
+def import_providers(body: ImportIn):
+    ts = now_iso()
+    with db() as c:
+        for p in body.providers:
+            d = _clean(p)
+            row = c.execute("select id from providers where name=?", (d["name"],)).fetchone()
+            if row:
+                c.execute("update providers set kind=?, base_url=?, model=?, enabled=?, updated_at=? where id=?",
+                          (d["kind"], d["base_url"], d["model"], d["enabled"], ts, row["id"]))
+                if d["api_key"]:
+                    c.execute("update providers set api_key_enc=? where id=?", (enc(d["api_key"]), row["id"]))
+            else:
+                c.execute("insert into providers(name,kind,base_url,api_key_enc,model,enabled,created_at,updated_at)"
+                          " values(?,?,?,?,?,?,?,?)", (d["name"], d["kind"], d["base_url"], enc(d["api_key"]),
+                                                        d["model"], d["enabled"], ts, ts))
+    return {"imported": len(body.providers)}
+
+
+app.mount("/", StaticFiles(directory=Path(__file__).resolve().parent / "static", html=True), name="static")
