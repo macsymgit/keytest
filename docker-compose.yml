@@ -1,0 +1,12 @@
+services:
+  keytest:
+    build: .
+    restart: unless-stopped
+    ports: ["127.0.0.1:${KEYTEST_PORT:-8000}:8000"]
+    volumes: ["./data:/app/data"]
+    extra_hosts: ["host.docker.internal:host-gateway"]
+    environment:
+      TZ: ${TZ:-UTC}
+      KEYTEST_CRON: ${KEYTEST_CRON:-}
+      KEYTEST_PASSWORD: ${KEYTEST_PASSWORD:-}
+      KEYTEST_SECRET_KEY: ${KEYTEST_SECRET_KEY:-}

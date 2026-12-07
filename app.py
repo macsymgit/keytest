@@ -519,7 +519,7 @@ def report_markdown(run_id: int) -> str:
         lines += [f"## ok ({len(rep['ok'])})", "", "| Provider | Model | Latency ms | Tokens in/out | Reply |",
                   "|---|---|---|---|---|"]
         for r in rep["ok"]:
-            reply = (r["response_text"] or "").replace("|", "\|").replace("\n", " ")[:120]
+            reply = (r["response_text"] or "").replace("|", "\\|").replace("\n", " ")[:120]
             lines.append(f"| {r['provider_name']} | {r['model']} | {r['latency_ms']} | "
                          f"{r['input_tokens'] or '-'}/{r['output_tokens'] or '-'} | {reply} |")
     return "\n".join(lines) + "\n"
@@ -1010,3 +1010,34 @@ def import_providers(body: ImportIn):
 
 
 app.mount("/", StaticFiles(directory=Path(__file__).resolve().parent / "static", html=True), name="static")
+
+
+# --- CLI (spec: "CLI") ---
+
+def main(argv: list[str]) -> int:
+    cmd = argv[0] if argv else "serve"
+    if cmd == "serve":
+        import uvicorn
+        uvicorn.run(app, host="0.0.0.0", port=8000, workers=1)  # one worker, or the scheduler runs once per worker
+        return 0
+    if cmd == "check":
+        logging.basicConfig(level=logging.WARNING)
+        init(DATA_DIR)
+
+        async def once() -> int:
+            rid = begin_run("cli")
+            await execute_run(rid)
+            await send_alerts(rid)
+            return rid
+
+        rid = asyncio.run(once())
+        print(report_markdown(rid))
+        with db() as c:
+            run = c.execute("select ok_count, total from runs where id=?", (rid,)).fetchone()
+        return 1 if run["ok_count"] < run["total"] else 0
+    print("usage: python app.py [serve|check]", file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

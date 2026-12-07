@@ -478,3 +478,14 @@ def test_unconfigured_targets_survive_master_key_change(tmp_path, monkeypatch): 
     monkeypatch.setenv("KEYTEST_SECRET_KEY", Fernet.generate_key().decode()); app.init(tmp_path)
     s = client().get("/api/settings").json()
     assert "targets_error" not in s and s["alert_targets"] == []
+
+
+# --- Task 10: CLI ---
+
+def test_cli_check_exit_code(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(app, "DATA_DIR", tmp_path); app.init(tmp_path)
+    app.HTTP_TRANSPORT = httpx.MockTransport(ok_handler)
+    add_provider("good")
+    assert app.main(["check"]) == 0
+    add_provider("broken", key="bad-key-0000000")
+    assert app.main(["check"]) == 1 and "broken" in capsys.readouterr().out
