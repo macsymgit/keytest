@@ -81,3 +81,37 @@ def test_init_aborts_running_runs(tmp_path):
     app.init(tmp_path)
     with app.db() as c:
         assert c.execute("select state from runs").fetchone()[0] == "aborted"
+
+
+# --- Task 2: failure classifier ---
+
+CASES = [  # (http_status, body, expected) — bodies modeled on documented provider formats
+    (200, "", "ok"),
+    (401, '{"error":{"message":"Incorrect API key provided: sk-ab***yz.","code":"invalid_api_key"}}', "invalid_key"),
+    (429, '{"error":{"message":"You exceeded your current quota, please check your plan and billing details.","type":"insufficient_quota","code":"insufficient_quota"}}', "no_credit"),
+    (429, '{"error":{"message":"Rate limit reached for gpt-4o on tokens per min (TPM)","code":"rate_limit_exceeded"}}', "rate_limited"),
+    (429, '[{"error":{"code":429,"message":"You exceeded your current quota, please check your plan and billing details.","status":"RESOURCE_EXHAUSTED"}}]', "rate_limited"),
+    (400, '[{"error":{"code":400,"message":"API key not valid. Please pass a valid API key.","status":"INVALID_ARGUMENT"}}]', "invalid_key"),
+    (400, '{"type":"error","error":{"type":"invalid_request_error","message":"Your credit balance is too low to access the Anthropic API."}}', "no_credit"),
+    (402, '{"error":{"message":"Insufficient Balance"}}', "no_credit"),
+    (403, '{"error":{"code":"unsupported_country_region_territory","message":"Country, region, or territory not supported"}}', "region_blocked"),
+    (403, '{"error":{"message":"You have insufficient permissions for this operation."}}', "invalid_key"),
+    (404, "", "model_not_found"),
+    (400, '{"error":{"message":"The model `gpt-9` does not exist","type":"invalid_request_error","code":"model_not_found"}}', "model_not_found"),
+    (500, "", "provider_down"), (529, "overloaded", "provider_down"),
+    (None, "", "provider_down"),
+    (418, "", "error"),
+    # interrogate 7: full OpenAI envelopes carry "type":"invalid_request_error"; must not read as model_not_found
+    (400, '{"error": {"message": "This model\'s maximum context length is 16385 tokens. However, your messages resulted in 20000 tokens. Please reduce the length of the messages.", "type": "invalid_request_error", "param": "messages", "code": "context_length_exceeded"}}', "error"),
+    (400, '{"error": {"message": "max_tokens is too large: 100000. This model supports at most 16384 completion tokens, whereas you provided 100000.", "type": "invalid_request_error", "param": "max_tokens", "code": "invalid_value"}}', "error"),
+    (400, '{"error": {"message": "Unsupported value: \'temperature\' does not support 0.7 with this model. Only the default (1) value is supported.", "type": "invalid_request_error", "param": "temperature", "code": "unsupported_value"}}', "error"),
+    (400, '[{"error":{"code":400,"message":"User location is not supported for the API use.","status":"FAILED_PRECONDITION"}}]', "region_blocked"),
+    (429, '{"error":{"message":"Rate limit exceeded: free-models-per-day. Add 10 credits to unlock 1000 free model requests per day","code":429}}', "rate_limited"),
+]
+
+@pytest.mark.parametrize("code,body,want", CASES)
+def test_classify(code, body, want):
+    assert app.classify(code, body) == want
+
+def test_every_failure_status_has_hint():
+    assert set(app.HINTS) == set(app.STATUS_ORDER)

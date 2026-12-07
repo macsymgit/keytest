@@ -1,6 +1,7 @@
 """keytest: check which LLM API keys still work. Spec: docs/superpowers/specs/2026-12-07-keytest-design.md"""
 import logging
 import os
+import re
 import sqlite3
 from contextlib import contextmanager
 from datetime import datetime, timezone
@@ -159,3 +160,51 @@ def init(data_dir: Path) -> None:
             c.execute("insert or ignore into settings(key,value) values(?,?)",
                       (key, enc(value) if key in SECRET_SETTINGS else value))
         c.execute("update runs set state='aborted', finished_at=? where state='running'", (now_iso(),))
+
+
+# --- failure classification (spec: "Failure classification") ---
+
+STATUS_ORDER = ["invalid_key", "no_credit", "region_blocked", "model_not_found", "rate_limited", "provider_down", "error"]
+HINTS = {
+    "invalid_key": "Key rejected. Check it was copied whole, is not revoked, and belongs to this provider.",
+    "no_credit": "Out of credit or quota. Top up or check the billing page.",
+    "region_blocked": "The provider refuses requests from this location. Use another region or a proxy.",
+    "model_not_found": "Model name wrong, or base URL wrong.",
+    "rate_limited": "Rate limited. Usually clears by itself; lower concurrency if it persists.",
+    "provider_down": "Provider unreachable, timed out or returned 5xx. Usually temporary.",
+    "error": "Unexpected response. Read the error text.",
+}
+
+
+def _has(pattern: str, body: str) -> bool:
+    return re.search(pattern, body, re.I) is not None
+
+
+def classify(http_status: int | None, body: str = "") -> str:
+    """First matching rule wins; order follows the spec table."""
+    code = http_status
+    if code is None:
+        return "provider_down"
+    if 200 <= code < 300:
+        return "ok"
+    if code == 402:
+        return "no_credit"
+    if code in (400, 403) and _has(r"insufficient_quota|insufficient.balance|credit|balance", body):
+        return "no_credit"
+    if code == 429 and _has(r"insufficient_quota", body):
+        return "no_credit"
+    if code in (400, 403) and _has(r"country|region|territory|location is not supported", body):
+        return "region_blocked"
+    if code in (401, 403):
+        return "invalid_key"
+    if code == 400 and _has(r"api.?key|unauthori[sz]ed|authentication", body):
+        return "invalid_key"
+    if code == 429:
+        return "rate_limited"
+    if code == 404:
+        return "model_not_found"
+    if code == 400 and _has(r'model[^"]{0,40}(not found|does not exist)|model_not_found|invalid model', body):
+        return "model_not_found"
+    if code >= 500:
+        return "provider_down"
+    return "error"
