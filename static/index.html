@@ -43,6 +43,7 @@
   dialog { border:1px solid var(--line); border-radius:10px; padding:20px; width:min(560px, 92vw); }
   dialog::backdrop { background:rgba(16,24,40,.35); }
   .row { display:flex; gap:8px; }
+  .help td:first-child { width:28%; } .help td:nth-child(2) { width:30%; } .help code { font-size:12.5px; }
   .split { display:grid; grid-template-columns: 300px 1fr; gap:16px; align-items:start; }
   .runlist tr { cursor:pointer; } .runlist tr.sel td { background:#eef2fe; }
   .targets td { padding:4px 6px; } .targets input, .targets select { padding:4px 6px; }
@@ -57,6 +58,7 @@
     <button role="tab" data-tab="providers" aria-selected="true">Providers</button>
     <button role="tab" data-tab="runs" aria-selected="false">Runs &amp; Reports</button>
     <button role="tab" data-tab="settings" aria-selected="false">Settings</button>
+    <button role="tab" data-tab="help" aria-selected="false">Help</button>
   </nav>
   <div class="sched"><div id="next-run">Next run: …</div><div id="last-run" class="muted"></div></div>
 </header>
@@ -132,6 +134,71 @@
         <span class="msg" id="settings-msg" role="status"></span></div>
     </form>
   </section>
+  <section id="tab-help" hidden>
+    <div class="card">
+      <h3>What each status means</h3>
+      <table class="help"><thead><tr><th>Status</th><th>Meaning</th><th>What to do</th></tr></thead><tbody>
+        <tr><td class="st-ok">ok</td><td>The provider accepted the key and answered.</td><td>Nothing. An empty reply can still be <code>ok</code>; see "Reply is empty" below.</td></tr>
+        <tr><td class="st-bad">invalid_key</td><td>The provider rejected the key.</td><td>Check the key was copied whole, is not revoked, and belongs to this provider.</td></tr>
+        <tr><td class="st-bad">no_credit</td><td>Out of credit or quota.</td><td>Top up, or check the provider's billing page.</td></tr>
+        <tr><td class="st-bad">region_blocked</td><td>The provider refuses requests from this location.</td><td>Use another region, or set <code>HTTPS_PROXY</code>.</td></tr>
+        <tr><td class="st-bad">model_not_found</td><td>Wrong model name, or wrong base URL.</td><td>Click <b>Fetch models</b> and pick one. Check the base URL (it usually ends in <code>/v1</code>).</td></tr>
+        <tr><td class="st-warn">rate_limited</td><td>Too many requests.</td><td>Usually clears by itself. Lower <b>Concurrency</b> in Settings if it persists.</td></tr>
+        <tr><td class="st-warn">provider_down</td><td>Unreachable, timed out, or a 5xx error.</td><td>Usually temporary. Raise <b>Timeout</b> in Settings for slow models.</td></tr>
+        <tr><td class="st-bad">error</td><td>Anything else.</td><td>Read the error text in the report; the cases below cover the common ones.</td></tr>
+      </tbody></table>
+    </div>
+    <div class="card">
+      <h3>Testing a provider</h3>
+      <table class="help"><thead><tr><th>Symptom</th><th>Cause</th><th>Fix</th></tr></thead><tbody>
+        <tr><td><code>error</code> 404 saying "This service only supports Codex CLI, Claude Code and Gemini CLI" or <code>unsupported_endpoint</code>. <b>Fetch models</b> works.</td>
+            <td>The provider is a relay that refuses chat requests (<code>/chat/completions</code>) and accepts only the request type Codex CLI sends.</td>
+            <td>Edit the provider and set <b>Kind</b> to <b>OpenAI Responses API (Codex)</b>. Keep the same base URL, key and model.</td></tr>
+        <tr><td><code>ok</code>, but the Reply column is empty and <b>Tokens out</b> equals the max tokens (for example 64/64 or 1024/1024).</td>
+            <td>A reasoning model spent the whole token limit on hidden reasoning before writing an answer. The key works.</td>
+            <td>Edit the provider: set <b>Reasoning effort</b> to <code>low</code>, and give it its own <b>Max tokens</b> (1024, or 2048 if replies are still empty). Leave <b>Default max tokens</b> in Settings at 64 so other providers stay cheap.</td></tr>
+        <tr><td>Reasoning model takes 10–30 s per test.</td><td>It reasons before answering, even on <code>low</code>.</td><td>Expected. If it times out, raise <b>Timeout</b> in Settings.</td></tr>
+        <tr><td>The model you want is not in the <b>Fetch models</b> list.</td>
+            <td>Some providers accept models they do not list (EXAONE accepts <code>k-exaone_v2.5</code> but lists only <code>k-exaone</code>).</td>
+            <td>Type the model name into the Model field and click <b>Test</b>. <code>model_not_found</code> means the provider really does not have it.</td></tr>
+        <tr><td><code>error</code> 400 mentioning <code>reasoning_effort</code> or <code>reasoning</code>.</td>
+            <td>This provider or model does not accept a reasoning effort.</td>
+            <td>Set <b>Reasoning effort</b> back to "not sent".</td></tr>
+        <tr><td>Provider shows "cannot decrypt key, re-enter it".</td>
+            <td><code>KEYTEST_SECRET_KEY</code> changed or was lost since the key was saved.</td>
+            <td>Restore the old value in <code>.env</code> and restart, or edit the provider and paste the key again.</td></tr>
+      </tbody></table>
+    </div>
+    <div class="card">
+      <h3>Running keytest</h3>
+      <table class="help"><thead><tr><th>Symptom</th><th>Cause</th><th>Fix</th></tr></thead><tbody>
+        <tr><td>The browser asks for a username and password.</td><td><code>KEYTEST_PASSWORD</code> is set in <code>.env</code>.</td>
+            <td>Any username works. The password is <code>KEYTEST_PASSWORD</code>: run <code>Select-String KEYTEST_PASSWORD .env</code> in PowerShell.</td></tr>
+        <tr><td>The server cannot start: port 8000 is already in use.</td><td>Another program holds it (on Windows, often WSL's <code>wslrelay</code>).</td>
+            <td>Set <code>KEYTEST_PORT</code> in <code>.env</code>, for example <code>8765</code>, and open that port. Both <code>run.ps1</code> and Docker read it.</td></tr>
+        <tr><td>Next run and times show UTC instead of your time zone.</td><td>Started from Git Bash, which drops <code>TZ</code> before Python starts.</td>
+            <td>Start from PowerShell with <code>.\run.ps1</code>, or with Docker.</td></tr>
+        <tr><td>PowerShell refuses to run <code>run.ps1</code>.</td><td>The script execution policy blocks it.</td>
+            <td>Run <code>powershell -ExecutionPolicy Bypass -File .\run.ps1</code>.</td></tr>
+        <tr><td>After updating keytest, a new option is missing, or a new setting does not stick.</td>
+            <td>The old server is still running, or the browser shows a cached copy of this page. An old server silently drops settings it does not know.</td>
+            <td>Stop the server (Ctrl+C) and start it again, then press Ctrl+F5 in the browser. With Docker: <code>docker compose up -d --build</code>.</td></tr>
+        <tr><td>Yellow banner: master key stored next to the database.</td><td><code>KEYTEST_SECRET_KEY</code> is empty, so keytest made <code>data/secret.key</code>.</td>
+            <td>Set <code>KEYTEST_SECRET_KEY</code> in <code>.env</code> and restart. Keys saved under the file key stay readable.</td></tr>
+      </tbody></table>
+    </div>
+    <div class="card">
+      <h3>Keeping keys safe</h3>
+      <table class="help"><thead><tr><th>Situation</th><th>Risk</th><th>Fix</th></tr></thead><tbody>
+        <tr><td>A key was pasted into a chat, ticket, email or command shared with others.</td><td>Anyone who can read it can use the key.</td>
+            <td>Revoke it on the provider's site and create a new one. Edit the provider and paste the new key (a blank key field keeps the old key).</td></tr>
+        <tr><td>You downloaded an <b>Export</b> file.</td><td>It holds every key in plain text.</td>
+            <td>Store it like a password. Keep it out of the project folder and out of git.</td></tr>
+        <tr><td>You want to back up provider settings.</td><td><code>data/keytest.db</code> is not in git, on purpose.</td>
+            <td>Use <b>Export</b>, and <b>Import</b> to restore. Settings such as max tokens and reasoning effort are included.</td></tr>
+      </tbody></table>
+    </div>
+  </section>
 </main>
 
 <dialog id="edit-dlg">
@@ -196,7 +263,7 @@ async function api(path, opts = {}) {
 document.querySelectorAll("nav button").forEach((b) => b.addEventListener("click", () => showTab(b.dataset.tab)));
 function showTab(name) {
   document.querySelectorAll("nav button").forEach((b) => b.setAttribute("aria-selected", String(b.dataset.tab === name)));
-  for (const t of ["providers", "runs", "settings"]) $(`#tab-${t}`).hidden = t !== name;
+  for (const t of ["providers", "runs", "settings", "help"]) $(`#tab-${t}`).hidden = t !== name;
   if (name === "providers") loadProviders();
   if (name === "runs") loadRuns();
   if (name === "settings") loadSettings();
