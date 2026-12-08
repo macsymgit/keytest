@@ -48,6 +48,8 @@ DEFAULT_SETTINGS = {
     "max_tokens": "64",
     "timeout_s": "60",
     "concurrency": "10",
+    "jitter_min_s": "1",  # random pause before each provider call in a full run
+    "jitter_max_s": "5",
     "retention_days": "90",
     "alert_policy": "changes",
     "alert_targets": "",
@@ -379,7 +381,6 @@ BUILTIN_PROMPTS = [
 ]
 GENERATE_INSTRUCTION = "Write one short, random, interesting question. Reply with the question only."
 RUN_ACTIVE = False
-RUN_JITTER_S = (1.0, 5.0)  # random pause before each provider call in a full run
 
 
 def provider_secret(row) -> str | None:
@@ -462,6 +463,7 @@ async def execute_run(run_id: int) -> None:
     try:
         max_tokens, timeout_s = int(get_setting("max_tokens")), float(get_setting("timeout_s"))
         sem = asyncio.Semaphore(int(get_setting("concurrency")))
+        jitter = float(get_setting("jitter_min_s")), float(get_setting("jitter_max_s"))
         prompt, source = await pick_prompt()
         with db() as c:
             c.execute("update runs set prompt=?, prompt_source=? where id=?", (prompt, source, run_id))
@@ -469,7 +471,7 @@ async def execute_run(run_id: int) -> None:
 
         async def one(row):
             async with sem:
-                await asyncio.sleep(random.uniform(*RUN_JITTER_S))
+                await asyncio.sleep(random.uniform(*jitter))
                 r = await _check_one(row, prompt, max_tokens, timeout_s)
             _save_result(run_id, row, r)
 
@@ -822,6 +824,8 @@ class SettingsIn(BaseModel):
     max_tokens: int | None = Field(None, ge=1, le=4096)
     timeout_s: int | None = Field(None, ge=1, le=600)
     concurrency: int | None = Field(None, ge=1, le=50)
+    jitter_min_s: int | None = Field(None, ge=0, le=60)
+    jitter_max_s: int | None = Field(None, ge=0, le=60)
     retention_days: int | None = Field(None, ge=1, le=3650)
     alert_policy: Literal["changes", "every_failure"] | None = None
     alert_targets: list[TargetIn] | None = None
@@ -1001,6 +1005,9 @@ def put_settings(s: SettingsIn):
             validate_cron(data["cron"])
         except ValueError as e:
             raise HTTPException(422, str(e))
+    lo = data.get("jitter_min_s", int(get_setting("jitter_min_s")))
+    if lo > data.get("jitter_max_s", int(get_setting("jitter_max_s"))):
+        raise HTTPException(422, "random wait: min must not exceed max")
     stored = read_secret("alert_targets")
     if "alert_targets" in data and stored is None and not data["alert_targets"]:
         del data["alert_targets"]  # GET showed [] because they are unreadable; keep them for when the right key returns

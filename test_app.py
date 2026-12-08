@@ -10,7 +10,8 @@ def clean_env(monkeypatch):
         monkeypatch.delenv(name, raising=False)
     app.HTTP_TRANSPORT = None
     app.RUN_ACTIVE = False
-    app.RUN_JITTER_S = (0, 0)
+    monkeypatch.setitem(app.DEFAULT_SETTINGS, "jitter_min_s", "0")
+    monkeypatch.setitem(app.DEFAULT_SETTINGS, "jitter_max_s", "0")
 
 
 # --- Task 1: storage, settings, encryption ---
@@ -574,7 +575,8 @@ def test_settings_masked_and_validated(tmp_path):                       # interr
     assert json.loads(app.get_setting("alert_targets"))[0]["url"].endswith("XXXXSECRET")
     s = c.get("/api/settings")
     assert s.json()["max_tokens"] == "32" and "hunter2" not in s.text and "XXXXSECRET" not in s.text
-    for bad in ({"cron": "not a cron"}, {"cron": "* * * * * *"}, {"cron": "0 0 30 2 *"}, {"concurrency": 0}):
+    for bad in ({"cron": "not a cron"}, {"cron": "* * * * * *"}, {"cron": "0 0 30 2 *"}, {"concurrency": 0},
+                {"jitter_min_s": 9, "jitter_max_s": 3}, {"jitter_max_s": 61}):
         assert c.put("/api/settings", json=bad).status_code == 422, bad
 
 def test_settings_after_master_key_change(tmp_path, monkeypatch):      # interrogate 6
