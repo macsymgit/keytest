@@ -379,6 +379,7 @@ BUILTIN_PROMPTS = [
 ]
 GENERATE_INSTRUCTION = "Write one short, random, interesting question. Reply with the question only."
 RUN_ACTIVE = False
+RUN_JITTER_S = (1.0, 5.0)  # random pause before each provider call in a full run
 
 
 def provider_secret(row) -> str | None:
@@ -468,6 +469,7 @@ async def execute_run(run_id: int) -> None:
 
         async def one(row):
             async with sem:
+                await asyncio.sleep(random.uniform(*RUN_JITTER_S))
                 r = await _check_one(row, prompt, max_tokens, timeout_s)
             _save_result(run_id, row, r)
 

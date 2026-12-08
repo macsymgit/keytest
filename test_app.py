@@ -10,6 +10,7 @@ def clean_env(monkeypatch):
         monkeypatch.delenv(name, raising=False)
     app.HTTP_TRANSPORT = None
     app.RUN_ACTIVE = False
+    app.RUN_JITTER_S = (0, 0)
 
 
 # --- Task 1: storage, settings, encryption ---
