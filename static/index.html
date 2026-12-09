@@ -124,11 +124,13 @@
   .grid label { color:var(--muted); font-size:13px; }
   .field-err { color:var(--bad); font-size:12.5px; grid-column:2; }
   .field-err:empty { display:none; }
-  input, select { font:inherit; color:var(--fg); background:var(--surface); width:100%; min-height:34px; padding:5px 10px;
+  input, select, textarea { font:inherit; color:var(--fg); background:var(--surface); width:100%; min-height:34px; padding:5px 10px;
                   border:1px solid var(--line-strong); border-radius:var(--r); transition:border-color .12s, box-shadow .12s; }
+  textarea { resize:vertical; }
+  .has-note { text-decoration:underline dotted; text-underline-offset:3px; cursor:help; }
   input::placeholder { color:var(--muted); opacity:.85; }
-  input:hover, select:hover { border-color:var(--muted); }
-  input:focus, select:focus { outline:none; border-color:var(--accent); box-shadow:0 0 0 3px var(--accent-soft); }
+  input:hover, select:hover, textarea:hover { border-color:var(--muted); }
+  input:focus, select:focus, textarea:focus { outline:none; border-color:var(--accent); box-shadow:0 0 0 3px var(--accent-soft); }
   input[type=checkbox] { width:18px; min-height:18px; height:18px; accent-color:var(--accent); justify-self:start; }
   .targets { margin:8px 0 12px; border:1px solid var(--line); border-radius:var(--r); }
   .targets td { padding:6px 8px; vertical-align:middle; }
@@ -358,6 +360,7 @@
       <label for="e-max">Max tokens</label><input id="e-max" type="number" min="1" max="4096" placeholder="blank = default from Settings">
       <label for="e-effort">Reasoning effort</label><select id="e-effort"><option value="">not sent</option><option>none</option><option>minimal</option><option>low</option><option>medium</option><option>high</option><option>xhigh</option></select>
       <label for="e-enabled">Enabled</label><input type="checkbox" id="e-enabled" checked>
+      <label for="e-comments">Comments</label><textarea id="e-comments" rows="3" maxlength="2000" placeholder="Shown when you hover the name in the list"></textarea>
     </div>
     <p class="err-text" id="err-edit"></p>
     <div id="try-result" class="muted"></div>
@@ -432,7 +435,7 @@ async function loadProviders() {
   providers = await api("/api/providers");
   $("#prov-body").innerHTML = providers.length ? providers.map((p) => `
     <tr>
-      <td>${esc(p.name)}${p.enabled ? "" : '<span class="tag">disabled</span>'}</td>
+      <td>${p.comments ? `<span class="has-note" title="${esc(p.comments)}">${esc(p.name)}</span>` : esc(p.name)}${p.enabled ? "" : '<span class="tag">disabled</span>'}</td>
       <td class="mono">${esc(p.model)}</td>
       <td class="mono ${p.key_ok ? "" : "err-text"}">${esc(p.key_mask) || '<span class="muted">none</span>'}</td>
       <td>${fmtStatus(p.status)}</td>
@@ -492,7 +495,7 @@ function openEdit(p) {
   $("#e-preset").value = ""; $("#e-name").value = p?.name || ""; $("#e-kind").value = p?.kind || "openai";
   $("#e-base").value = p?.base_url || ""; $("#e-key").value = ""; $("#e-model").value = p?.model || "";
   $("#e-enabled").checked = p ? p.enabled : true; $("#e-max").value = p?.max_tokens ?? "";
-  $("#e-effort").value = p?.reasoning_effort ?? "";
+  $("#e-effort").value = p?.reasoning_effort ?? ""; $("#e-comments").value = p?.comments ?? "";
   $("#e-key").placeholder = p ? "blank = keep current key" : "API key (blank for Ollama)";
   $("#e-models").innerHTML = ""; $("#err-models").textContent = ""; $("#err-edit").textContent = "";
   $("#try-result").textContent = "";
@@ -527,7 +530,7 @@ $("#edit-form").addEventListener("submit", async (ev) => {
   const body = {name: $("#e-name").value, kind: $("#e-kind").value, base_url: $("#e-base").value,
                 api_key: $("#e-key").value, model: $("#e-model").value, enabled: $("#e-enabled").checked,
                 max_tokens: $("#e-max").value ? Number($("#e-max").value) : null,
-                reasoning_effort: $("#e-effort").value || null};
+                reasoning_effort: $("#e-effort").value || null, comments: $("#e-comments").value};
   try {
     if (editing) await api(`/api/providers/${editing.id}`, {method: "PUT", json: body});
     else await api("/api/providers", {method: "POST", json: body});

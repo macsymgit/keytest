@@ -67,7 +67,7 @@ create table if not exists providers(
   id integer primary key, name text unique not null, kind text not null, base_url text not null,
   api_key_enc text not null default '', model text not null default '', enabled integer not null default 1,
   last_alerted_status text, created_at text not null, updated_at text not null,
-  max_tokens integer, reasoning_effort text);
+  max_tokens integer, reasoning_effort text, comments text not null default '');
 create table if not exists runs(
   id integer primary key, trigger text not null, state text not null, prompt text, prompt_source text,
   started_at text not null, finished_at text, total integer not null default 0, ok_count integer not null default 0);
@@ -179,7 +179,7 @@ def init(data_dir: Path) -> None:
         c.execute("pragma journal_mode=wal")
         c.executescript(SCHEMA)
         have = {r[1] for r in c.execute("pragma table_info(providers)")}
-        for col, typ in (("max_tokens", "integer"), ("reasoning_effort", "text")):  # columns added after release
+        for col, typ in (("max_tokens", "integer"), ("reasoning_effort", "text"), ("comments", "text not null default ''")):  # columns added after release
             if col not in have:
                 c.execute(f"alter table providers add column {col} {typ}")
         cron, CRON_ERROR = env("KEYTEST_CRON", DEFAULT_SETTINGS["cron"]), None
@@ -794,6 +794,7 @@ class ProviderIn(BaseModel):
     enabled: bool = True
     max_tokens: int | None = Field(None, ge=1, le=4096)  # None: use the max_tokens setting
     reasoning_effort: Literal["none", "minimal", "low", "medium", "high", "xhigh"] | None = None  # None: not sent
+    comments: str = Field("", max_length=2000)
 
 
 class ModelsIn(BaseModel):
@@ -840,7 +841,7 @@ class SettingsIn(BaseModel):
 def _clean(p: ProviderIn) -> dict:
     return {"name": p.name.strip(), "kind": p.kind, "base_url": p.base_url.strip().rstrip("/"),
             "api_key": p.api_key.strip(), "model": p.model.strip(), "enabled": int(p.enabled),
-            "max_tokens": p.max_tokens, "reasoning_effort": p.reasoning_effort}
+            "max_tokens": p.max_tokens, "reasoning_effort": p.reasoning_effort, "comments": p.comments.strip()}
 
 
 def _provider_row(pid: int):
@@ -861,7 +862,7 @@ def list_providers():
         key = provider_secret(r)
         out.append({"id": r["id"], "name": r["name"], "kind": r["kind"], "base_url": r["base_url"],
                     "model": r["model"], "enabled": bool(r["enabled"]), "max_tokens": r["max_tokens"],
-                    "reasoning_effort": r["reasoning_effort"], "key_ok": key is not None,
+                    "reasoning_effort": r["reasoning_effort"], "comments": r["comments"], "key_ok": key is not None,
                     "key_mask": mask(key) if key is not None else "cannot decrypt key, re-enter it",
                     **stats.get(r["id"], {})})
     return out
@@ -872,10 +873,10 @@ def create_provider(p: ProviderIn):
     d, ts = _clean(p), now_iso()
     try:
         with db() as c:
-            pid = c.execute("insert into providers(name,kind,base_url,api_key_enc,model,enabled,max_tokens,reasoning_effort,created_at,updated_at)"
-                            " values(?,?,?,?,?,?,?,?,?,?)", (d["name"], d["kind"], d["base_url"], enc(d["api_key"]),
+            pid = c.execute("insert into providers(name,kind,base_url,api_key_enc,model,enabled,max_tokens,reasoning_effort,comments,created_at,updated_at)"
+                            " values(?,?,?,?,?,?,?,?,?,?,?)", (d["name"], d["kind"], d["base_url"], enc(d["api_key"]),
                                                           d["model"], d["enabled"], d["max_tokens"],
-                                                          d["reasoning_effort"], ts, ts)).lastrowid
+                                                          d["reasoning_effort"], d["comments"], ts, ts)).lastrowid
     except sqlite3.IntegrityError:
         raise HTTPException(409, "a provider with this name exists")
     return {"id": pid}
@@ -888,9 +889,9 @@ def update_provider(pid: int, p: ProviderIn):
     try:
         with db() as c:
             c.execute("update providers set name=?, kind=?, base_url=?, model=?, enabled=?, max_tokens=?,"
-                      " reasoning_effort=?, updated_at=? where id=?",
+                      " reasoning_effort=?, comments=?, updated_at=? where id=?",
                       (d["name"], d["kind"], d["base_url"], d["model"], d["enabled"], d["max_tokens"],
-                       d["reasoning_effort"], now_iso(), pid))
+                       d["reasoning_effort"], d["comments"], now_iso(), pid))
             if d["api_key"]:
                 c.execute("update providers set api_key_enc=? where id=?", (enc(d["api_key"]), pid))
     except sqlite3.IntegrityError:
@@ -1057,7 +1058,8 @@ def export():
         rows = c.execute("select * from providers order by id").fetchall()
     return {"providers": [{"name": r["name"], "kind": r["kind"], "base_url": r["base_url"],
                            "api_key": provider_secret(r) or "", "model": r["model"], "enabled": bool(r["enabled"]),
-                           "max_tokens": r["max_tokens"], "reasoning_effort": r["reasoning_effort"]}
+                           "max_tokens": r["max_tokens"], "reasoning_effort": r["reasoning_effort"],
+                           "comments": r["comments"]}
                           for r in rows]}
 
 
@@ -1074,15 +1076,15 @@ def import_providers(body: ImportIn):
             row = c.execute("select id from providers where name=?", (d["name"],)).fetchone()
             if row:
                 c.execute("update providers set kind=?, base_url=?, model=?, enabled=?, max_tokens=?, reasoning_effort=?,"
-                          " updated_at=? where id=?", (d["kind"], d["base_url"], d["model"], d["enabled"], d["max_tokens"],
-                                                       d["reasoning_effort"], ts, row["id"]))
+                          " comments=?, updated_at=? where id=?", (d["kind"], d["base_url"], d["model"], d["enabled"], d["max_tokens"],
+                                                       d["reasoning_effort"], d["comments"], ts, row["id"]))
                 if d["api_key"]:
                     c.execute("update providers set api_key_enc=? where id=?", (enc(d["api_key"]), row["id"]))
             else:
-                c.execute("insert into providers(name,kind,base_url,api_key_enc,model,enabled,max_tokens,reasoning_effort,created_at,updated_at)"
-                          " values(?,?,?,?,?,?,?,?,?,?)", (d["name"], d["kind"], d["base_url"], enc(d["api_key"]),
+                c.execute("insert into providers(name,kind,base_url,api_key_enc,model,enabled,max_tokens,reasoning_effort,comments,created_at,updated_at)"
+                          " values(?,?,?,?,?,?,?,?,?,?,?)", (d["name"], d["kind"], d["base_url"], enc(d["api_key"]),
                                                         d["model"], d["enabled"], d["max_tokens"],
-                                                          d["reasoning_effort"], ts, ts))
+                                                          d["reasoning_effort"], d["comments"], ts, ts))
     return {"imported": len(body.providers)}
 
 

@@ -302,6 +302,17 @@ def test_provider_reasoning_effort_saved_and_sent(tmp_path):
     app.init(tmp_path / "other"); c.post("/api/import", json=exp)
     assert c.get("/api/providers").json()[0]["reasoning_effort"] == "low"
 
+def test_provider_comments_saved_and_exported(tmp_path):
+    app.init(tmp_path); c = client()
+    pid = c.post("/api/providers", json={"name":"r","kind":"openai","base_url":"https://x.test/v1","comments":" team key, expires May "}).json()["id"]
+    assert c.get("/api/providers").json()[0]["comments"] == "team key, expires May"
+    exp = c.get("/api/export").json(); assert exp["providers"][0]["comments"] == "team key, expires May"
+    c.put(f"/api/providers/{pid}", json={"name":"r","kind":"openai","base_url":"https://x.test/v1"})
+    assert c.get("/api/providers").json()[0]["comments"] == ""
+    assert c.post("/api/providers", json={"name":"z","kind":"openai","base_url":"https://x.test/v1","comments":"x"*2001}).status_code == 422
+    app.init(tmp_path / "other"); c.post("/api/import", json=exp)
+    assert c.get("/api/providers").json()[0]["comments"] == "team key, expires May"
+
 def test_old_database_gains_max_tokens_column(tmp_path):
     con = sqlite3.connect(tmp_path / "keytest.db")   # providers table as created before per-provider max_tokens
     con.execute("create table providers(id integer primary key, name text unique not null, kind text not null,"
@@ -312,7 +323,7 @@ def test_old_database_gains_max_tokens_column(tmp_path):
     con.commit(); con.close()
     app.init(tmp_path); app.init(tmp_path)        # twice: the upgrade must be idempotent
     p = client().get("/api/providers").json()[0]
-    assert p["max_tokens"] is None and p["reasoning_effort"] is None
+    assert p["max_tokens"] is None and p["reasoning_effort"] is None and p["comments"] == ""
 
 def test_second_begin_refused(tmp_path):
     app.init(tmp_path)
@@ -594,7 +605,7 @@ def test_import_export_roundtrip(tmp_path):
     app.init(tmp_path); c = client()
     data = {"providers": [{"name":"g","kind":"openai","base_url":"https://x.test/v1","api_key":"k-123456789012","model":"m","enabled":True}]}
     assert c.post("/api/import", json=data).json() == {"imported": 1}
-    assert c.get("/api/export").json() == {"providers": [dict(data["providers"][0], max_tokens=None, reasoning_effort=None)]}  # older exports lack max_tokens
+    assert c.get("/api/export").json() == {"providers": [dict(data["providers"][0], max_tokens=None, reasoning_effort=None, comments="")]}  # older exports lack max_tokens
 
 
 def test_unconfigured_targets_survive_master_key_change(tmp_path, monkeypatch):   # found in Task 9 browser check
