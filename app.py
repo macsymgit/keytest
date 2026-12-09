@@ -50,7 +50,7 @@ DEFAULT_SETTINGS = {
     "concurrency": "10",
     "jitter_min_s": "1",  # random pause before each provider call in a full run
     "jitter_max_s": "5",
-    "retention_days": "90",
+    "retention_days": "15",
     "alert_policy": "changes",
     "alert_targets": "",
     "smtp_host": "",
