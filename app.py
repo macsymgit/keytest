@@ -1,4 +1,4 @@
-"""keytest: check which LLM API keys still work. Spec: docs/superpowers/specs/2026-12-07-keytest-design.md"""
+"""keytest: check which LLM API keys still work."""
 import asyncio
 import base64
 import binascii
@@ -196,7 +196,7 @@ def init(data_dir: Path) -> None:
         c.execute("update runs set state='aborted', finished_at=? where state='running'", (now_iso(),))
 
 
-# --- failure classification (spec: "Failure classification") ---
+# --- failure classification ---
 
 STATUS_ORDER = ["invalid_key", "no_credit", "region_blocked", "model_not_found", "rate_limited", "provider_down", "error"]
 HINTS = {
@@ -215,7 +215,7 @@ def _has(pattern: str, body: str) -> bool:
 
 
 def classify(http_status: int | None, body: str = "") -> str:
-    """First matching rule wins; order follows the spec table."""
+    """First matching rule wins; order matters."""
     code = http_status
     if code is None:
         return "provider_down"
@@ -246,7 +246,7 @@ def classify(http_status: int | None, body: str = "") -> str:
     return "error"
 
 
-# --- provider adapters (spec: "Provider adapters") ---
+# --- provider adapters ---
 
 PRESETS = [
     {"name": "OpenAI", "kind": "openai", "base_url": "https://api.openai.com/v1"},
@@ -361,7 +361,7 @@ async def list_models(p: dict, timeout_s: float = 15) -> list[str]:
     return sorted(m["id"] for m in resp.json()["data"])
 
 
-# --- check runner (spec: "Check runner") ---
+# --- check runner ---
 
 BUILTIN_PROMPTS = [
     "What is the capital of Australia?", "Name a prime number between 50 and 60.",
@@ -560,7 +560,7 @@ def report_markdown(run_id: int) -> str:
     return "\n".join(lines) + "\n"
 
 
-# --- alerts (spec: "Alerts") ---
+# --- alerts ---
 
 TRANSIENT = {"rate_limited", "provider_down"}
 ALERT_TYPES = ("slack", "discord", "telegram", "webhook")
@@ -687,7 +687,7 @@ async def send_test_alert() -> list[dict]:
     return await _send_everywhere("keytest test alert", {"test": True})
 
 
-# --- scheduler (spec: "Scheduler") ---
+# --- scheduler ---
 
 SCHED: dict = {"cron": None, "target": None}
 
@@ -738,7 +738,7 @@ async def scheduler_loop() -> None:
         await asyncio.sleep(max(1, min(30, target.timestamp() - time.time())) if target else 30)
 
 
-# --- HTTP API (spec: "GUI", "Security") ---
+# --- HTTP API ---
 
 PASSWORD = env("KEYTEST_PASSWORD")
 LOCAL_HOSTS = {"localhost", "127.0.0.1"}
@@ -1091,13 +1091,15 @@ def import_providers(body: ImportIn):
 app.mount("/", StaticFiles(directory=Path(__file__).resolve().parent / "static", html=True), name="static")
 
 
-# --- CLI (spec: "CLI") ---
+# --- CLI ---
 
 def main(argv: list[str]) -> int:
     cmd = argv[0] if argv else "serve"
     if cmd == "serve":
         import uvicorn
-        uvicorn.run(app, host="0.0.0.0", port=8000, workers=1)  # one worker, or the scheduler runs once per worker
+        # 127.0.0.1 by default: without a password the Host check is all that guards /api/export, and a non-browser
+        # client can fake Host. The image sets KEYTEST_HOST=0.0.0.0; compose publishes the port on 127.0.0.1 only.
+        uvicorn.run(app, host=env("KEYTEST_HOST", "127.0.0.1"), port=8000, workers=1)  # one worker, or the scheduler runs once per worker
         return 0
     if cmd == "check":
         logging.basicConfig(level=logging.WARNING)

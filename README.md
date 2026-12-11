@@ -2,12 +2,17 @@
 
 keytest checks which of your LLM API keys still work, and why the rest don't. It sends one short prompt to every provider you add, on demand from a web page or on a cron schedule, and sorts the results by failure type. It keeps the history and can alert you when a key changes status.
 
+Use it only with keys you own.
+
+![The provider list](docs/screenshot.png)
+
 It is one container with one SQLite file. It speaks the OpenAI-compatible API (OpenAI, Groq, DeepSeek, OpenRouter, Gemini's OpenAI endpoint, Ollama and others), the OpenAI Responses API, and the Anthropic API. Pick **OpenAI Responses API (Codex)** as the kind for relays that accept only Codex CLI traffic and answer chat requests with `unsupported_endpoint`.
 
 ## Quick start
 
 ```sh
 cp .env.example .env
+mkdir data   # on Linux, so the folder belongs to you and not root
 python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"
 # paste the output after KEYTEST_SECRET_KEY= in .env, and set TZ to your time zone
 docker compose up -d --build
@@ -50,12 +55,14 @@ The **Help** tab in the app lists each status and the common problems (relays th
 
 ```sh
 python app.py check   # one run: prints the report, sends alerts, exits 1 if anything failed
-python app.py serve   # the web app on port 8000 (what the container runs)
+python app.py serve   # the web app on 127.0.0.1:8000 (KEYTEST_HOST changes the address)
 ```
 
 On Windows without Docker, `.\run.ps1` loads `.env` and runs the web app from `.venv` on `127.0.0.1:$KEYTEST_PORT` (create the venv first: `python -m venv .venv` then `.venv\Scripts\pip install -r requirements.txt`). Run it from PowerShell, not Git Bash, which drops `TZ` before Python starts. If scripts are blocked, use `powershell -ExecutionPolicy Bypass -File .\run.ps1`.
 
 `check` uses the same `data/` folder. The run lock lives in the server process, so `check` does not see a run the server is doing at the same time, and two overlapping runs can send duplicate alerts. Run `check` when the server is stopped, or use the GUI or API when it is running.
+
+The container runs as uid 1000. On Linux, if an older install left `./data` owned by root, run `sudo chown -R 1000:1000 data` once.
 
 ## Proxies
 

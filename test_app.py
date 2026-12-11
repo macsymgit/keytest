@@ -667,3 +667,14 @@ def test_save_under_wrong_key_keeps_unreadable_targets(tmp_path, monkeypatch):  
     assert client().put("/api/settings", json={"alert_targets": [], "max_tokens": 32}).status_code == 200
     monkeypatch.setenv("KEYTEST_SECRET_KEY", key_a); app.init(tmp_path)
     assert json.loads(app.get_setting("alert_targets"))[0]["url"] == "https://hooks.test/x"
+
+
+def test_serve_binds_localhost_unless_told(monkeypatch):
+    import uvicorn
+    seen = []
+    monkeypatch.setattr(uvicorn, "run", lambda *a, **kw: seen.append(kw["host"]))
+    monkeypatch.delenv("KEYTEST_HOST", raising=False)
+    app.main(["serve"])
+    monkeypatch.setenv("KEYTEST_HOST", "0.0.0.0")
+    app.main(["serve"])
+    assert seen == ["127.0.0.1", "0.0.0.0"]
