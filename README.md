@@ -60,6 +60,8 @@ python app.py serve   # the web app on 127.0.0.1:8000 (KEYTEST_HOST changes the 
 
 On Windows without Docker, `.\run.ps1` loads `.env` and runs the web app from `.venv` on `127.0.0.1:$KEYTEST_PORT` (create the venv first: `python -m venv .venv` then `.venv\Scripts\pip install -r requirements.txt`). Run it from PowerShell, not Git Bash, which drops `TZ` before Python starts. If scripts are blocked, use `powershell -ExecutionPolicy Bypass -File .\run.ps1`.
 
+On Linux or macOS without Docker, `./run.sh` does the same (create the venv with `python3 -m venv .venv` then `.venv/bin/pip install -r requirements.txt`).
+
 `check` uses the same `data/` folder. The run lock lives in the server process, so `check` does not see a run the server is doing at the same time, and two overlapping runs can send duplicate alerts. Run `check` when the server is stopped, or use the GUI or API when it is running.
 
 The container runs as uid 1000. On Linux, if an older install left `./data` owned by root, run `sudo chown -R 1000:1000 data` once.
