@@ -441,13 +441,19 @@ async function loadProviders() {
       <td>${fmtStatus(p.status)}</td>
       <td class="muted" title="${esc(when(p.since))}">${p.since ? ago(p.since) : NA}</td>
       <td class="num">${p.uptime_30d ?? NA}</td>
-      <td class="actions"><button class="btn sm" data-test="${p.id}">Test</button> <button class="btn sm" data-edit="${p.id}" aria-label="Edit ${esc(p.name)}">Edit</button></td>
+      <td class="actions"><button class="btn sm" data-test="${p.id}">Test</button> <button class="btn sm" data-edit="${p.id}" aria-label="Edit ${esc(p.name)}">Edit</button> <button class="btn sm danger" data-del="${p.id}" aria-label="Delete ${esc(p.name)}">Delete</button></td>
     </tr>`).join("") : '<tr><td colspan="7" class="empty">No providers yet. Click <b>+ Add</b> to add your first key.</td></tr>';
 }
 $("#prov-body").addEventListener("click", async (ev) => {
   const t = ev.target.closest("button");
   if (!t) return;
   if (t.dataset.edit) return openEdit(providers.find((p) => p.id == t.dataset.edit));
+  if (t.dataset.del) {
+    const p = providers.find((p) => p.id == t.dataset.del);
+    if (!confirm(`Delete provider "${p.name}"? This cannot be undone.`)) return;
+    try { await api(`/api/providers/${p.id}`, {method: "DELETE"}); } catch (e) { $("#prov-msg").textContent = e.message; }
+    return loadProviders();
+  }
   if (t.dataset.test) {
     t.disabled = true; t.textContent = "Testing…";
     try {
@@ -538,7 +544,7 @@ $("#edit-form").addEventListener("submit", async (ev) => {
   } catch (e) { $("#err-edit").textContent = e.message; }
 });
 $("#delete-btn").addEventListener("click", async () => {
-  if (!editing) return;
+  if (!editing || !confirm(`Delete provider "${editing.name}"? This cannot be undone.`)) return;
   await api(`/api/providers/${editing.id}`, {method: "DELETE"});
   $("#edit-dlg").close(); loadProviders();
 });
