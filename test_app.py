@@ -155,6 +155,40 @@ def test_openai_retries_with_max_completion_tokens():
     assert run_call(h).status == "ok"
     assert len(seen) == 2 and seen[1]["max_completion_tokens"] == 64
 
+STREAM_REQUIRED = {"error": {"code": "stream_required", "type": "invalid_request_error",
+                             "message": "This site only accepts streaming requests; please set \"stream\": true."}}
+
+def _sse(*events):
+    return "".join(f"data: {json.dumps(e)}\n\n" for e in events) + "data: [DONE]\n\n"
+
+@pytest.mark.parametrize("kind,stream", [
+    ("openai", _sse({"choices": [{"delta": {"content": "Par"}}]}, {"choices": [{"delta": {"content": "is"}}]},
+                    {"choices": [], "usage": {"prompt_tokens": 9, "completion_tokens": 3}})),
+    ("openai-responses", _sse({"type": "response.output_text.delta", "delta": "Par"},
+                              {"type": "response.completed", "response": {"output": [{"type": "message", "content": [
+                                  {"type": "output_text", "text": "Paris"}]}], "usage": {"input_tokens": 9, "output_tokens": 3}}})),
+    ("anthropic", _sse({"type": "message_start", "message": {"usage": {"input_tokens": 9, "output_tokens": 1}}},
+                       {"type": "content_block_delta", "delta": {"type": "text_delta", "text": "Par"}},
+                       {"type": "content_block_delta", "delta": {"type": "text_delta", "text": "is"}},
+                       {"type": "message_delta", "usage": {"output_tokens": 3}})),
+])
+def test_retries_with_stream_when_provider_requires_it(kind, stream):
+    seen = []
+    def h(req):
+        body = json.loads(req.content); seen.append(body)
+        if not body.get("stream"):
+            return httpx.Response(400, json=STREAM_REQUIRED)
+        return httpx.Response(200, text=stream, headers={"content-type": "text/event-stream"})
+    r = run_call(h, kind=kind)
+    assert (r.status, r.text, r.input_tokens, r.output_tokens) == ("ok", "Paris", 9, 3)
+    assert len(seen) == 2 and seen[1]["stream"] is True
+
+def test_upstream_400_does_not_retry_with_stream():
+    seen = []
+    def h(req):
+        seen.append(req); return httpx.Response(400, json={"error": {"message": "upstream rejected the request"}})
+    assert run_call(h).status == "error" and len(seen) == 1
+
 def test_anthropic_ok():
     def h(req):
         assert req.url.path == "/v1/messages"

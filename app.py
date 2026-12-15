@@ -313,6 +313,27 @@ def _parse_ok(kind: str, data: dict) -> tuple[str, int | None, int | None]:
     return text, usage.get("prompt_tokens"), usage.get("completion_tokens")
 
 
+def _from_sse(kind: str, raw: str) -> dict:
+    """Rebuild the non-streaming response body from a server-sent event stream."""
+    events = [json.loads(d) for line in raw.splitlines()
+              if line.startswith("data:") and (d := line[5:].strip()) and d != "[DONE]"]
+    if kind == "openai-responses":  # completed, incomplete and failed events all carry the whole response
+        return next(e["response"] for e in reversed(events) if isinstance(e.get("response"), dict))
+    if kind == "anthropic":
+        text, usage = "", {}
+        for e in events:
+            if e.get("type") == "message_start":
+                usage |= e["message"].get("usage") or {}
+            elif e.get("type") == "content_block_delta":
+                text += e["delta"].get("text", "")
+            elif e.get("type") == "message_delta":
+                usage |= e.get("usage") or {}
+        return {"content": [{"type": "text", "text": text}], "usage": usage}
+    text = "".join(((e.get("choices") or [{}])[0].get("delta") or {}).get("content") or "" for e in events)
+    usage = next((e["usage"] for e in reversed(events) if e.get("usage")), {})
+    return {"choices": [{"message": {"content": text}}], "usage": usage}
+
+
 async def call_provider(p: dict, prompt: str, max_tokens: int, timeout_s: float) -> CallResult:
     base, key, kind = p["base_url"].rstrip("/"), p["api_key"], p["kind"]
     messages = [{"role": "user", "content": prompt}]
@@ -336,6 +357,10 @@ async def call_provider(p: dict, prompt: str, max_tokens: int, timeout_s: float)
                 body = {k: v for k, v in body.items() if k != "max_tokens"} | {"max_completion_tokens": max_tokens}
                 start = time.perf_counter()
                 resp = await client.post(url, json=body, headers=_headers(p))
+            if resp.status_code == 400 and _has(r"\bstream", resp.text):  # relays that accept only streaming
+                body["stream"] = True
+                start = time.perf_counter()
+                resp = await client.post(url, json=body, headers=_headers(p))
     except httpx.TransportError as e:
         latency = int((time.perf_counter() - start) * 1000)
         return CallResult(classify(None), None, "", None, None, latency, scrub(f"{type(e).__name__}: {e}", key))
@@ -347,8 +372,8 @@ async def call_provider(p: dict, prompt: str, max_tokens: int, timeout_s: float)
     if status != "ok":
         return CallResult(status, resp.status_code, "", None, None, latency, scrub(resp.text, key))
     try:
-        text, tin, tout = _parse_ok(kind, resp.json())
-    except (ValueError, AttributeError, TypeError, IndexError):
+        text, tin, tout = _parse_ok(kind, _from_sse(kind, resp.text) if body.get("stream") else resp.json())
+    except (ValueError, AttributeError, TypeError, IndexError, KeyError, StopIteration):
         return CallResult("error", resp.status_code, "", None, None, latency,
                           scrub("2xx response was not the expected JSON: " + resp.text, key))
     return CallResult("ok", resp.status_code, scrub(text, key), tin, tout, latency, "")
