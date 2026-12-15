@@ -336,6 +336,38 @@ def test_provider_reasoning_effort_saved_and_sent(tmp_path):
     app.init(tmp_path / "other"); c.post("/api/import", json=exp)
     assert c.get("/api/providers").json()[0]["reasoning_effort"] == "low"
 
+def test_stream_marked_after_retry_works_and_editable(tmp_path):
+    app.init(tmp_path); seen = []; c = client()
+    def h(req):
+        body = json.loads(req.content); seen.append(body)
+        if not body.get("stream"):
+            return httpx.Response(400, json=STREAM_REQUIRED)
+        return httpx.Response(200, text=_sse({"choices": [{"delta": {"content": "x"}}]}))
+    app.HTTP_TRANSPORT = httpx.MockTransport(h)
+    pid = c.post("/api/providers", json={"name":"s","kind":"openai","base_url":"https://x.test/v1","api_key":"k","model":"m"}).json()["id"]
+    assert c.get("/api/providers").json()[0]["stream"] is False
+    assert c.post(f"/api/providers/{pid}/test").json()["status"] == "ok" and len(seen) == 2
+    assert c.get("/api/providers").json()[0]["stream"] is True
+    assert c.post(f"/api/providers/{pid}/test").json()["status"] == "ok" and len(seen) == 3 and seen[2]["stream"] is True
+    assert c.get("/api/export").json()["providers"][0]["stream"] is True
+    c.put(f"/api/providers/{pid}", json={"name":"s","kind":"openai","base_url":"https://x.test/v1","model":"m","stream":False})
+    assert c.get("/api/providers").json()[0]["stream"] is False
+
+def test_stream_not_marked_when_retry_fails(tmp_path):
+    app.init(tmp_path); c = client()
+    app.HTTP_TRANSPORT = httpx.MockTransport(lambda q: httpx.Response(400, json=STREAM_REQUIRED))
+    pid = c.post("/api/providers", json={"name":"s","kind":"openai","base_url":"https://x.test/v1","api_key":"k","model":"m"}).json()["id"]
+    assert c.post(f"/api/providers/{pid}/test").json()["status"] == "error"
+    assert c.get("/api/providers").json()[0]["stream"] is False
+
+def test_try_reports_streamed():
+    def h(req):
+        if not json.loads(req.content).get("stream"):
+            return httpx.Response(400, json=STREAM_REQUIRED)
+        return httpx.Response(200, text=_sse({"choices": [{"delta": {"content": "x"}}]}))
+    assert run_call(h).streamed is True
+    assert run_call(lambda q: httpx.Response(200, json={"choices":[{"message":{"content":"x"}}]})).streamed is False
+
 def test_provider_comments_saved_and_exported(tmp_path):
     app.init(tmp_path); c = client()
     pid = c.post("/api/providers", json={"name":"r","kind":"openai","base_url":"https://x.test/v1","comments":" team key, expires May "}).json()["id"]
@@ -357,7 +389,7 @@ def test_old_database_gains_max_tokens_column(tmp_path):
     con.commit(); con.close()
     app.init(tmp_path); app.init(tmp_path)        # twice: the upgrade must be idempotent
     p = client().get("/api/providers").json()[0]
-    assert p["max_tokens"] is None and p["reasoning_effort"] is None and p["comments"] == ""
+    assert p["max_tokens"] is None and p["reasoning_effort"] is None and p["comments"] == "" and p["stream"] is False
 
 def test_second_begin_refused(tmp_path):
     app.init(tmp_path)
@@ -639,7 +671,7 @@ def test_import_export_roundtrip(tmp_path):
     app.init(tmp_path); c = client()
     data = {"providers": [{"name":"g","kind":"openai","base_url":"https://x.test/v1","api_key":"k-123456789012","model":"m","enabled":True}]}
     assert c.post("/api/import", json=data).json() == {"imported": 1}
-    assert c.get("/api/export").json() == {"providers": [dict(data["providers"][0], max_tokens=None, reasoning_effort=None, comments="")]}  # older exports lack max_tokens
+    assert c.get("/api/export").json() == {"providers": [dict(data["providers"][0], max_tokens=None, reasoning_effort=None, comments="", stream=False)]}  # older exports lack max_tokens
 
 
 def test_unconfigured_targets_survive_master_key_change(tmp_path, monkeypatch):   # found in Task 9 browser check

@@ -67,7 +67,7 @@ create table if not exists providers(
   id integer primary key, name text unique not null, kind text not null, base_url text not null,
   api_key_enc text not null default '', model text not null default '', enabled integer not null default 1,
   last_alerted_status text, created_at text not null, updated_at text not null,
-  max_tokens integer, reasoning_effort text, comments text not null default '');
+  max_tokens integer, reasoning_effort text, comments text not null default '', stream integer not null default 0);
 create table if not exists runs(
   id integer primary key, trigger text not null, state text not null, prompt text, prompt_source text,
   started_at text not null, finished_at text, total integer not null default 0, ok_count integer not null default 0);
@@ -179,7 +179,8 @@ def init(data_dir: Path) -> None:
         c.execute("pragma journal_mode=wal")
         c.executescript(SCHEMA)
         have = {r[1] for r in c.execute("pragma table_info(providers)")}
-        for col, typ in (("max_tokens", "integer"), ("reasoning_effort", "text"), ("comments", "text not null default ''")):  # columns added after release
+        for col, typ in (("max_tokens", "integer"), ("reasoning_effort", "text"), ("comments", "text not null default ''"),
+                         ("stream", "integer not null default 0")):  # columns added after release
             if col not in have:
                 c.execute(f"alter table providers add column {col} {typ}")
         cron, CRON_ERROR = env("KEYTEST_CRON", DEFAULT_SETTINGS["cron"]), None
@@ -273,6 +274,7 @@ class CallResult:
     output_tokens: int | None
     latency_ms: int
     error: str
+    streamed: bool = False  # the provider refused a plain request and a streaming retry worked
 
     @property
     def ok(self) -> bool:
@@ -343,6 +345,8 @@ async def call_provider(p: dict, prompt: str, max_tokens: int, timeout_s: float)
         url, body = f"{base}/responses", {"model": p["model"], "input": prompt, "max_output_tokens": max(16, max_tokens)}
     else:
         url, body = f"{base}/chat/completions", {"model": p["model"], "max_tokens": max_tokens, "messages": messages}
+    if p.get("stream"):
+        body["stream"] = True
     if effort := p.get("reasoning_effort"):  # the Anthropic Messages API has no such field
         if kind == "openai":
             body["reasoning_effort"] = effort
@@ -357,7 +361,8 @@ async def call_provider(p: dict, prompt: str, max_tokens: int, timeout_s: float)
                 body = {k: v for k, v in body.items() if k != "max_tokens"} | {"max_completion_tokens": max_tokens}
                 start = time.perf_counter()
                 resp = await client.post(url, json=body, headers=_headers(p))
-            if resp.status_code == 400 and _has(r"\bstream", resp.text):  # relays that accept only streaming
+            retried = resp.status_code == 400 and not body.get("stream") and _has(r"\bstream", resp.text)
+            if retried:  # relays that accept only streaming
                 body["stream"] = True
                 start = time.perf_counter()
                 resp = await client.post(url, json=body, headers=_headers(p))
@@ -376,7 +381,7 @@ async def call_provider(p: dict, prompt: str, max_tokens: int, timeout_s: float)
     except (ValueError, AttributeError, TypeError, IndexError, KeyError, StopIteration):
         return CallResult("error", resp.status_code, "", None, None, latency,
                           scrub("2xx response was not the expected JSON: " + resp.text, key))
-    return CallResult("ok", resp.status_code, scrub(text, key), tin, tout, latency, "")
+    return CallResult("ok", resp.status_code, scrub(text, key), tin, tout, latency, "", retried)
 
 
 async def list_models(p: dict, timeout_s: float = 15) -> list[str]:
@@ -417,7 +422,7 @@ def provider_secret(row) -> str | None:
 
 def _provider_dict(row, key: str) -> dict:
     return {"kind": row["kind"], "base_url": row["base_url"], "api_key": key, "model": row["model"],
-            "reasoning_effort": row["reasoning_effort"]}
+            "reasoning_effort": row["reasoning_effort"], "stream": bool(row["stream"])}
 
 
 def begin_run(trigger: str) -> int | None:
@@ -463,6 +468,8 @@ async def _check_one(row, prompt: str, max_tokens: int, timeout_s: float) -> Cal
 
 def _save_result(run_id: int, row, r: CallResult) -> int:
     with db() as c:
+        if r.streamed:  # remember, so later checks skip the refused plain request
+            c.execute("update providers set stream=1 where id=?", (row["id"],))
         return c.execute(
             "insert into results(run_id,provider_id,provider_name,model,status,http_status,latency_ms,input_tokens,"
             "output_tokens,response_text,error_text,created_at) values(?,?,?,?,?,?,?,?,?,?,?,?)",
@@ -820,6 +827,7 @@ class ProviderIn(BaseModel):
     max_tokens: int | None = Field(None, ge=1, le=4096)  # None: use the max_tokens setting
     reasoning_effort: Literal["none", "minimal", "low", "medium", "high", "xhigh"] | None = None  # None: not sent
     comments: str = Field("", max_length=2000)
+    stream: bool = False  # send "stream": true; set automatically when a provider requires it
 
 
 class ModelsIn(BaseModel):
@@ -833,6 +841,7 @@ class TryIn(ModelsIn):
     model: str = ""
     max_tokens: int | None = Field(None, ge=1, le=4096)
     reasoning_effort: Literal["none", "minimal", "low", "medium", "high", "xhigh"] | None = None
+    stream: bool = False
 
 
 class TargetIn(BaseModel):
@@ -866,7 +875,8 @@ class SettingsIn(BaseModel):
 def _clean(p: ProviderIn) -> dict:
     return {"name": p.name.strip(), "kind": p.kind, "base_url": p.base_url.strip().rstrip("/"),
             "api_key": p.api_key.strip(), "model": p.model.strip(), "enabled": int(p.enabled),
-            "max_tokens": p.max_tokens, "reasoning_effort": p.reasoning_effort, "comments": p.comments.strip()}
+            "max_tokens": p.max_tokens, "reasoning_effort": p.reasoning_effort, "comments": p.comments.strip(),
+            "stream": int(p.stream)}
 
 
 def _provider_row(pid: int):
@@ -887,7 +897,7 @@ def list_providers():
         key = provider_secret(r)
         out.append({"id": r["id"], "name": r["name"], "kind": r["kind"], "base_url": r["base_url"],
                     "model": r["model"], "enabled": bool(r["enabled"]), "max_tokens": r["max_tokens"],
-                    "reasoning_effort": r["reasoning_effort"], "comments": r["comments"], "key_ok": key is not None,
+                    "reasoning_effort": r["reasoning_effort"], "comments": r["comments"], "stream": bool(r["stream"]), "key_ok": key is not None,
                     "key_mask": mask(key) if key is not None else "cannot decrypt key, re-enter it",
                     **stats.get(r["id"], {})})
     return out
@@ -898,10 +908,10 @@ def create_provider(p: ProviderIn):
     d, ts = _clean(p), now_iso()
     try:
         with db() as c:
-            pid = c.execute("insert into providers(name,kind,base_url,api_key_enc,model,enabled,max_tokens,reasoning_effort,comments,created_at,updated_at)"
-                            " values(?,?,?,?,?,?,?,?,?,?,?)", (d["name"], d["kind"], d["base_url"], enc(d["api_key"]),
+            pid = c.execute("insert into providers(name,kind,base_url,api_key_enc,model,enabled,max_tokens,reasoning_effort,comments,stream,created_at,updated_at)"
+                            " values(?,?,?,?,?,?,?,?,?,?,?,?)", (d["name"], d["kind"], d["base_url"], enc(d["api_key"]),
                                                           d["model"], d["enabled"], d["max_tokens"],
-                                                          d["reasoning_effort"], d["comments"], ts, ts)).lastrowid
+                                                          d["reasoning_effort"], d["comments"], d["stream"], ts, ts)).lastrowid
     except sqlite3.IntegrityError:
         raise HTTPException(409, "a provider with this name exists")
     return {"id": pid}
@@ -914,9 +924,9 @@ def update_provider(pid: int, p: ProviderIn):
     try:
         with db() as c:
             c.execute("update providers set name=?, kind=?, base_url=?, model=?, enabled=?, max_tokens=?,"
-                      " reasoning_effort=?, comments=?, updated_at=? where id=?",
+                      " reasoning_effort=?, comments=?, stream=?, updated_at=? where id=?",
                       (d["name"], d["kind"], d["base_url"], d["model"], d["enabled"], d["max_tokens"],
-                       d["reasoning_effort"], d["comments"], now_iso(), pid))
+                       d["reasoning_effort"], d["comments"], d["stream"], now_iso(), pid))
             if d["api_key"]:
                 c.execute("update providers set api_key_enc=? where id=?", (enc(d["api_key"]), pid))
     except sqlite3.IntegrityError:
@@ -953,7 +963,7 @@ async def try_provider(t: TryIn):
     key = _form_key(t)
     prompt, source = await pick_prompt()
     p = {"kind": t.kind, "base_url": t.base_url.strip(), "api_key": key, "model": t.model.strip(),
-         "reasoning_effort": t.reasoning_effort}
+         "reasoning_effort": t.reasoning_effort, "stream": t.stream}
     r = await call_provider(p, prompt, t.max_tokens or int(get_setting("max_tokens")), float(get_setting("timeout_s")))
     return asdict(r) | {"prompt": prompt, "prompt_source": source}
 
@@ -1084,7 +1094,7 @@ def export():
     return {"providers": [{"name": r["name"], "kind": r["kind"], "base_url": r["base_url"],
                            "api_key": provider_secret(r) or "", "model": r["model"], "enabled": bool(r["enabled"]),
                            "max_tokens": r["max_tokens"], "reasoning_effort": r["reasoning_effort"],
-                           "comments": r["comments"]}
+                           "comments": r["comments"], "stream": bool(r["stream"])}
                           for r in rows]}
 
 
@@ -1101,15 +1111,15 @@ def import_providers(body: ImportIn):
             row = c.execute("select id from providers where name=?", (d["name"],)).fetchone()
             if row:
                 c.execute("update providers set kind=?, base_url=?, model=?, enabled=?, max_tokens=?, reasoning_effort=?,"
-                          " comments=?, updated_at=? where id=?", (d["kind"], d["base_url"], d["model"], d["enabled"], d["max_tokens"],
-                                                       d["reasoning_effort"], d["comments"], ts, row["id"]))
+                          " comments=?, stream=?, updated_at=? where id=?", (d["kind"], d["base_url"], d["model"], d["enabled"], d["max_tokens"],
+                                                       d["reasoning_effort"], d["comments"], d["stream"], ts, row["id"]))
                 if d["api_key"]:
                     c.execute("update providers set api_key_enc=? where id=?", (enc(d["api_key"]), row["id"]))
             else:
-                c.execute("insert into providers(name,kind,base_url,api_key_enc,model,enabled,max_tokens,reasoning_effort,comments,created_at,updated_at)"
-                          " values(?,?,?,?,?,?,?,?,?,?,?)", (d["name"], d["kind"], d["base_url"], enc(d["api_key"]),
+                c.execute("insert into providers(name,kind,base_url,api_key_enc,model,enabled,max_tokens,reasoning_effort,comments,stream,created_at,updated_at)"
+                          " values(?,?,?,?,?,?,?,?,?,?,?,?)", (d["name"], d["kind"], d["base_url"], enc(d["api_key"]),
                                                         d["model"], d["enabled"], d["max_tokens"],
-                                                          d["reasoning_effort"], d["comments"], ts, ts))
+                                                          d["reasoning_effort"], d["comments"], d["stream"], ts, ts))
     return {"imported": len(body.providers)}
 
 
